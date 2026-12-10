@@ -34,7 +34,7 @@
 
 | 方案 | 实测 / 公开速度（括号内为硬件与权重） | 优势 | 不足 |
 |---|---|---|---|
-| **QOM（本项目）** | 48 tok/s 关投机 / **58–110 tok/s** 常规（DFlash2）/ **45 tok/s** 高熵中文散文（M6 32 GB, IQ3_XXS） | 进程物理内存约 15–16 GB；原生 `.app`；三接口同开；内置 DFlash2 + SAM + MTP 自动兜底、内存+SSD 多 Agent 缓存、纯 CPU 识图（0 显存） | 仅支持 Qwen4-35B-A3B；未引入持久 Metal 循环，高带宽 Max/Ultra 机型极限并发不及 `sinter` |
+| **QOM（本项目）** | 48 tok/s 关投机 / **61–110 tok/s** 常规（DFlash2）/ **45 tok/s** 高熵中文散文（M6 32 GB, IQ3_XXS） | 进程物理内存约 15–17 GB；原生 `.app`；三接口同开；内置 DFlash2 + SAM + MTP 自动兜底、内存+SSD 多 Agent 缓存、纯 CPU 识图（0 显存） | 仅支持 Qwen4-35B-A3B；未引入持久 Metal 循环，高带宽 Max/Ultra 机型极限并发不及 `sinter` |
 | **`llama.cpp`** | 60–120+ tok/s（M4 Pro / Max, 配 MTP） | 模型生态全；支持 Q4 KV 与 128K–256K 超长上下文；跨平台成熟 | 需手动调参（词典卸载/锁内存/mmproj）；桌面与 Anthropic/Responses 支持弱于专用网关 |
 | **`srbryers/sinter`** | 97 tok/s 无投机 / 162–362 tok/s（M3 Ultra 96 GB, 4-bit, DFlash2） | Metal 4 持久内核 + DFlash2，高带宽大内存机型与多路并发吞吐最高 | 偏高配大内存机型（4-bit 占内存大）；无桌面端与磁盘分层缓存 |
 | **`chenwainuo/qwen4_fast`** | 56.6 tok/s（M2 Pro 16 GB, IQ3_XXS, DFlash2+SAM） | 支持 Metal 与 CUDA（3090 482–560 / 5090 1,679 tok/s）；16 GB 可跑 | 纯命令行形态；无桌面端与三合一多 Agent 网关 |
@@ -46,20 +46,20 @@
 
 ### 本机可复现实测（M6 基础版 32 GB，IQ3_XXS，Q8_0 KV）
 
-以下数据均可通过仓库内的 [`scripts/bench_suite.py`](./scripts/bench_suite.py) 一键复现（热身后单轮 256 tokens，`temperature=0.0`）：
+以下数据均可通过仓库内的 [`scripts/bench_suite.py`](./scripts/bench_suite.py) 一键复现（热身后单轮 256 tokens，`temperature=0.0`；OpenAI Chat 响应的 `timings` 中含 SAM / DFlash2 / MTP 分来源草稿计数）：
 
 | 场景 | 关闭加速 | 原生 MTP (`d=2`) | DFlash2 | Hybrid (`SAM+DFlash2+MTP`) |
 |---|---:|---:|---:|---:|
-| 数学推导（`math`） | 48.4 tok/s | 75.8 tok/s | 109.6 tok/s | 108.8 tok/s |
-| 原创 Rust 编码（`rust_code`） | 48.3 tok/s | 75.5 tok/s | 80.7 tok/s | 80.2 tok/s |
-| 中文技术问答（`zh_qa`） | 48.2 tok/s | 66.5 tok/s | 63.1 tok/s | 57.5 tok/s |
-| 高熵中文散文（`zh_prose`） | 47.8 tok/s | 44.0 tok/s | 44.8 tok/s | 45.3 tok/s |
-| 进程物理内存占用（`top mem`） | 14 GB | 15 GB | 15 GB | 16 GB |
+| 数学推导（`math`） | 47.6 tok/s | 75.2 tok/s | 109.6 tok/s | 107.5 tok/s |
+| 原创 Rust 编码（`rust_code`） | 48.3 tok/s | 75.3 tok/s | 90.7 tok/s | 78.8 tok/s |
+| 中文技术问答（`zh_qa`） | 48.0 tok/s | 65.7 tok/s | 62.8 tok/s | 61.3 tok/s |
+| 高熵中文散文（`zh_prose`） | 47.3 tok/s | 43.8 tok/s | 44.4 tok/s | 45.1 tok/s |
+| 进程物理内存占用（`top mem`，含最多 2 GB MLX 缓冲缓存，会有波动） | 14 GB | 15 GB | 15–17 GB | 16 GB |
 
 其他实测参考：
 - 首字填充（Prefill，512 tok）：约 1,215 tok/s（`./run.sh bench`）；
 - 冷启动加载：主模型约 5.6 秒，DFlash2 约 0.32 秒，纯 CPU 视觉约 1.25 秒；
-- 多轮思考回归（首轮生成 2,250 tokens，后续轮次剥离思考内容触发快照回退）：第 2 / 3 轮仍保持缓存命中与 DFlash2 加速（54–65 tok/s）；
+- 多轮思考回归（首轮生成 2,250 tokens，后续轮次剥离思考内容触发快照回退）：第 2 / 3 轮仍保持缓存命中，DFlash2 继续起草（与 MTP 交替），55.1 / 55.3 tok/s；
 - 截图识别（512×192 PNG，纯 CPU 编图）：编图约 0.40 秒，端到端约 0.88–0.96 秒，不占 GPU 显存；
 - 工具调用与 JSON 约束：并行多工具调用、OpenAI/Anthropic 指定工具名、`json_object` 均通过验证；
 - 投机验证在**分布上等价于主干**（同模式下重复运行确定一致；批量验证与逐 token 解码在近似平票的 token 上可能因浮点舍入顺序产生细微差异）。

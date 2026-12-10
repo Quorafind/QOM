@@ -682,6 +682,13 @@ async fn openai_chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -
         "decode_tokens_per_second": stats.decode_tps(),
         "draft_tokens": stats.drafted,
         "draft_accepted": stats.accepted,
+        // Per-source split, so clients and `scripts/bench_suite.py` can tell DFlash2 from MTP/SAM.
+        "sam_drafted": stats.sam_drafted,
+        "sam_accepted": stats.sam_accepted,
+        "dflash_drafted": stats.dflash_drafted,
+        "dflash_accepted": stats.dflash_accepted,
+        "mtp_drafted": stats.mtp_drafted,
+        "mtp_accepted": stats.mtp_accepted,
     });
     if is_completion {
         return Json(json!({
