@@ -26,69 +26,21 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp target/release/qwen4 "$MACOS_DIR/qwen4"
 chmod +x "$MACOS_DIR/qwen4"
 
-# Generate a crisp macOS .icns icon if iconutil + python3 are available
+# Embed pre-compiled macOS AppIcon.icns (with iconutil fallback if rebuilt from assets/AppIcon.png)
 ICON_ENTRY=""
-if command -v iconutil >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+if [[ -f "assets/AppIcon.icns" ]]; then
+  cp "assets/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+  ICON_ENTRY="  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>"
+elif [[ -f "assets/AppIcon.png" ]] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
   ICONSET="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$ICONSET"
-  python3 - "$ICONSET" <<'PY'
-import os, struct, sys, zlib, math
-
-out_dir = sys.argv[1]
-
-def write_png(path, size):
-    w = h = size
-    rows = bytearray()
-    cx = cy = (size - 1) / 2.0
-    r_outer = size * 0.44
-    corner = size * 0.22
-    half = size * 0.44
-    for y in range(h):
-        rows.append(0)
-        dy = abs(y - cy)
-        for x in range(w):
-            dx = abs(x - cx)
-            # Rounded square SDF
-            qx = max(dx - (half - corner), 0.0)
-            qy = max(dy - (half - corner), 0.0)
-            dist = math.hypot(qx, qy) - corner
-            if dist > 1.0:
-                rows.extend((0, 0, 0, 0))
-                continue
-            alpha = 1.0 if dist <= -0.5 else max(0.0, min(1.0, 0.5 - dist / 1.5))
-            # Deep sapphire-to-indigo gradient
-            t = (x + y) / (2.0 * size)
-            r = int(20 + 28 * t)
-            g = int(42 + 62 * t)
-            b = int(128 + 112 * t)
-
-            # Stylized lightning / Q ring highlight in center
-            nx = (x - cx) / (size * 0.28)
-            ny = (y - cy) / (size * 0.28)
-            rad = math.hypot(nx, ny)
-            ring = abs(rad - 0.72)
-            # Tail of "Q"
-            tail = abs((nx - ny) - 0.0) < 0.16 and nx > 0.25 and nx < 1.05 and ny > 0.25 and ny < 1.05
-            if ring < 0.17 or tail:
-                r, g, b = 248, 250, 255
-            elif rad < 0.30:
-                r, g, b = 96, 165, 250
-
-            rows.extend((r, g, b, int(alpha * 255)))
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
-    with open(path, "wb") as f:
-        f.write(raw)
-
-for sz in (16, 32, 128, 256, 512):
-    write_png(os.path.join(out_dir, f"icon_{sz}x{sz}.png"), sz)
-    write_png(os.path.join(out_dir, f"icon_{sz}x{sz}@2x.png"), sz * 2)
-PY
-  if iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns" 2>/dev/null; then
+  for sz in 16 32 128 256 512; do
+    sips -s format png -z "$sz" "$sz" "assets/AppIcon.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -s format png -z "$sz2" "$sz2" "assets/AppIcon.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  if iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"; then
     ICON_ENTRY="  <key>CFBundleIconFile</key>
   <string>AppIcon</string>"
   fi

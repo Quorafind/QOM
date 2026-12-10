@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./assets/AppIcon.png" width="76" alt="QOM App Icon" />
+</p>
+
 # QOM (Qwen 4 on MAC) — Apple Silicon 原生 Rust + MLX 推理与桌面网关
 
 > [GitHub](https://github.com/Quorafind/QOM) · [Linux.do 社区](https://linux.do) · [cpui 官网](https://cpui.io) · [模型权重（ISTA-DASLab GGUF）](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Qwen4 官方模型](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Apple MLX](https://github.com/ml-explore/mlx)
