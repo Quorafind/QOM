@@ -5,6 +5,7 @@ pub mod engine;
 pub mod gguf;
 pub mod gui;
 pub mod kernels;
+pub mod kv_store;
 pub mod model;
 pub mod mx;
 pub mod quant;

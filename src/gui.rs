@@ -14,7 +14,8 @@ use cpui::{
 use tokio::sync::mpsc;
 
 use crate::discover::{self, AppPrefs, ModelFiles};
-use crate::engine::{Engine, EngineOpts, SpecMode};
+use crate::engine::{CacheTier, Engine, EngineOpts, SpecMode};
+use crate::kv_store::{self, FlashKvStore};
 use crate::model::Model;
 use crate::mx;
 use crate::sampler::SamplingParams;
@@ -38,6 +39,7 @@ pub struct GuiConfig {
     pub spec_mode: SpecMode,
     pub sam_draft: usize,
     pub cache_slots: usize,
+    pub ssd_cache_gb: usize,
     pub chunk: usize,
     pub effort: Effort,
     pub max_tokens: usize,
@@ -71,6 +73,7 @@ struct QwenApp {
     spec_mode: SpecMode,
     sam_draft: usize,
     cache_slots: usize,
+    ssd_cache_gb: usize,
     chunk: usize,
     effort: Effort,
     max_tokens: usize,
@@ -115,6 +118,8 @@ impl QwenApp {
             .unwrap_or(cfg.spec_mode);
         let sam_draft = prefs.sam_draft.unwrap_or(cfg.sam_draft).clamp(4, 16);
         let cache_slots = prefs.cache_slots.unwrap_or(cfg.cache_slots).clamp(1, 4);
+        let ssd_cache_gb = prefs.ssd_cache_gb.unwrap_or(cfg.ssd_cache_gb);
+        let (init_ssd_entries, init_ssd_bytes) = kv_store::inspect_default_disk_cache();
         let effort = prefs
             .effort
             .as_deref()
@@ -128,6 +133,9 @@ impl QwenApp {
         init_tele.spec_mode = spec_mode;
         init_tele.sam_draft = sam_draft;
         init_tele.cache_slots = cache_slots;
+        init_tele.ssd_cache_gb = ssd_cache_gb;
+        init_tele.ssd_entries = init_ssd_entries;
+        init_tele.ssd_used_bytes = init_ssd_bytes;
         init_tele.effort = effort;
         init_tele.phase = if selected_model.is_some() { ServerPhase::Stopped } else { ServerPhase::NoModel };
         if let Some(mf) = &selected_model {
@@ -151,6 +159,7 @@ impl QwenApp {
             spec_mode,
             sam_draft,
             cache_slots,
+            ssd_cache_gb,
             chunk: cfg.chunk,
             effort,
             max_tokens: cfg.max_tokens,
@@ -177,6 +186,7 @@ impl QwenApp {
         self.prefs.spec_mode = Some(self.spec_mode.as_str().to_string());
         self.prefs.sam_draft = Some(self.sam_draft);
         self.prefs.cache_slots = Some(self.cache_slots);
+        self.prefs.ssd_cache_gb = Some(self.ssd_cache_gb);
         self.prefs.effort = Some(self.effort.as_str().to_string());
         self.prefs.save();
     }
@@ -233,6 +243,7 @@ impl QwenApp {
         let spec_mode = self.spec_mode;
         let sam_draft = self.sam_draft;
         let cache_slots = self.cache_slots;
+        let ssd_cache_gb = self.ssd_cache_gb;
         let chunk = self.chunk;
         let effort = self.effort;
         let max_tokens = self.max_tokens;
@@ -251,6 +262,7 @@ impl QwenApp {
             s.spec_mode = spec_mode;
             s.sam_draft = sam_draft;
             s.cache_slots = cache_slots;
+            s.ssd_cache_gb = ssd_cache_gb;
             s.active_cache_slots = 0;
             s.effort = effort;
         });
@@ -261,10 +273,16 @@ impl QwenApp {
         std::thread::Builder::new()
             .name("mlx-engine".into())
             .spawn(move || {
-                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64)> {
+                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64, FlashKvStore, u64)> {
                     let tok = Tok::load(&mf.tokenizer)?;
                     let load_mtp = spec_mode.uses_mtp() && draft > 0;
                     let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
+                    let model_sig = kv_store::model_fingerprint(&mf.model, &model.cfg, mf.ngram.is_some());
+                    let kv_store = FlashKvStore::open(
+                        kv_store::default_cache_dir(),
+                        model_sig,
+                        (ssd_cache_gb as u64) * (1024 * 1024 * 1024),
+                    );
                     let wired_gb = mx::pin_weights().unwrap_or(0.0);
                     let engine = Engine {
                         model,
@@ -291,17 +309,30 @@ impl QwenApp {
                         effort,
                         max_tokens,
                         tele.clone(),
+                        kv_store.clone(),
                     )?;
-                    Ok((engine, srv, jrx, wired_gb))
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig))
                 })();
                 match res {
-                    Ok((engine, srv, jrx, wired_gb)) => {
-                        tele.update(|s| s.wired_gb = wired_gb);
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig)) => {
+                        let ks = kv_store.stats();
+                        tele.update(|s| {
+                            s.wired_gb = wired_gb;
+                            s.ssd_entries = ks.entries;
+                            s.ssd_used_bytes = ks.total_bytes;
+                        });
                         let _ = tx.send(LoaderMsg::Ready(srv));
                         if let Some(w) = waker_slot.lock().unwrap().as_ref() {
                             w.wake();
                         }
-                        crate::server::run_engine_on_current_thread(engine, jrx, tele, cache_slots);
+                        crate::server::run_engine_on_current_thread(
+                            engine,
+                            jrx,
+                            tele,
+                            cache_slots,
+                            kv_store,
+                            model_sig,
+                        );
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -745,16 +776,33 @@ impl QwenApp {
                     snap.spec_mode.label_zh().into()
                 },
             );
+            let kv_sub = match snap.last_cache_tier {
+                CacheTier::ColdSsd => format!(
+                    "SSD 恢复 {} tok ({:.0}ms) · 命中 R:{}/S:{}",
+                    snap.last_cached_tokens, snap.last_ssd_restore_ms, snap.ram_cache_hits, snap.ssd_cache_hits
+                ),
+                CacheTier::HotRam => format!(
+                    "RAM 命中 {} tok · 命中 R:{}/S:{}",
+                    snap.last_cached_tokens, snap.ram_cache_hits, snap.ssd_cache_hits
+                ),
+                CacheTier::None => format!(
+                    "RAM {}/{} 槽 · SSD {} 快照 ({:.0} MB)",
+                    snap.active_cache_slots,
+                    snap.cache_slots,
+                    snap.ssd_entries,
+                    snap.ssd_used_bytes as f64 / 1e6
+                ),
+            };
             metric_card(
                 ui,
                 theme,
-                "首字填充",
+                "首字填充 / FlashKV",
                 if snap.last_prefill_tps > 0.0 {
                     format!("{:.0} tok/s", snap.last_prefill_tps)
                 } else {
                     "-- tok/s".into()
                 },
-                format!("KV 命中 {} tok · 槽位 {}/{}", snap.last_cached_tokens, snap.active_cache_slots, snap.cache_slots),
+                kv_sub,
             );
             let spec_val = if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 {
                 let total_d = snap.last_sam_drafted + snap.last_mtp_drafted;
@@ -790,9 +838,17 @@ impl QwenApp {
                 ui.card().w_fill().p(14).gap(10).children(|ui| {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         ui.icon(IconName::Zap).text_color(theme.accent);
-                        ui.text("融合加速引擎（100% 无损验证）").font_semibold();
+                        ui.text("融合加速引擎 + FlashKV 多 Agent 分层缓存").font_semibold();
                         ui.spacer();
-                        ui.badge(format!("LRU 前缀缓存 {} 槽", self.cache_slots)).tone(Tone::Success);
+                        let kv_badge = if self.ssd_cache_gb > 0 {
+                            format!(
+                                "RAM {} 槽 + SSD {} GB ({} 快照)",
+                                self.cache_slots, self.ssd_cache_gb, snap.ssd_entries
+                            )
+                        } else {
+                            format!("RAM {} 槽 (SSD 关闭)", self.cache_slots)
+                        };
+                        ui.badge(kv_badge).tone(Tone::Success);
                     });
                     ui.row().w_fill().items_center().gap(10).children(|ui| {
                         ui.segmented(&mut self.spec_mode).small().children(|g| {
@@ -805,7 +861,8 @@ impl QwenApp {
                         let dirty = self.spec_mode != snap.spec_mode
                             || self.sam_draft != snap.sam_draft
                             || self.draft != snap.draft
-                            || self.cache_slots != snap.cache_slots;
+                            || self.cache_slots != snap.cache_slots
+                            || self.ssd_cache_gb != snap.ssd_cache_gb;
                         if dirty && snap.phase == ServerPhase::Running {
                             if ui.button("应用加速配置").primary().small().icon(IconName::Refresh).clicked() {
                                 self.start_server();
@@ -1070,10 +1127,15 @@ impl QwenApp {
                                                 100.0 * log.mtp_accepted as f64 / log.mtp_drafted as f64
                                             ));
                                         }
+                                        let cache_tag = match log.cache_tier {
+                                            CacheTier::ColdSsd => format!("+{} SSD {:.0}ms", log.cached_tokens, log.ssd_restore_ms),
+                                            CacheTier::HotRam => format!("+{} RAM", log.cached_tokens),
+                                            CacheTier::None => "+0".into(),
+                                        };
                                         ui.text(format!(
-                                            "prompt {} (+{} cached) · gen {} · prefill {:.0} tok/s · decode {:.1} tok/s ({:.2} tok/step){}",
+                                            "prompt {} ({}) · gen {} · prefill {:.0} tok/s · decode {:.1} tok/s ({:.2} tok/step){}",
                                             log.prompt_tokens.saturating_sub(log.cached_tokens),
-                                            log.cached_tokens,
+                                            cache_tag,
                                             log.gen_tokens,
                                             log.prefill_tps,
                                             log.decode_tps,
@@ -1211,6 +1273,38 @@ impl QwenApp {
                                 g.item(3usize, "3 (默认)");
                                 g.item(4usize, "4");
                             });
+                        });
+                    });
+
+                    ui.column().gap(4).children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text(format!(
+                                "FlashKV NVMe 磁盘缓存上限（多 Agent 冷热分层 · 当前 {} 快照 / {:.1} MB）",
+                                snap.ssd_entries,
+                                snap.ssd_used_bytes as f64 / 1e6
+                            ))
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                            ui.spacer();
+                            if ui.button("清空 SSD 缓存").outline().small().icon(IconName::Trash).clicked() {
+                                if let Some(srv) = &self.server {
+                                    srv.clear_ssd_cache();
+                                } else {
+                                    let _ = kv_store::clear_default_disk_cache();
+                                }
+                                self.telemetry.update(|s| {
+                                    s.ssd_entries = 0;
+                                    s.ssd_used_bytes = 0;
+                                });
+                                self.show_toast("已清空 FlashKV SSD 缓存");
+                            }
+                        });
+                        ui.segmented(&mut self.ssd_cache_gb).children(|g| {
+                            g.item(0usize, "关闭");
+                            g.item(2usize, "2 GB");
+                            g.item(4usize, "4 GB (默认)");
+                            g.item(8usize, "8 GB");
+                            g.item(16usize, "16 GB");
                         });
                     });
 

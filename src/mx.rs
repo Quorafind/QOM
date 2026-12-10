@@ -145,6 +145,54 @@ pub fn to_vec_i32(a: &Array) -> Result<Vec<i32>> {
     Ok(a.as_slice::<i32>().to_vec())
 }
 
+/// Copies an MLX array's raw contiguous bytes (Float16 or Float32) to host memory with zero conversion.
+pub fn to_raw_bytes(a: &Array) -> Result<(Vec<i32>, Dtype, Vec<u8>)> {
+    let dt = a.dtype();
+    let c = a.contiguous()?;
+    c.eval()?;
+    let shape = c.shape().to_vec();
+    let nbytes = unsafe { mlx_sys::mlx_array_nbytes(c.as_ptr()) };
+    if nbytes == 0 {
+        return Ok((shape, dt, Vec::new()));
+    }
+    let ptr: *const u8 = match dt {
+        Dtype::Float32 => unsafe { mlx_sys::mlx_array_data_float32(c.as_ptr()) as *const u8 },
+        Dtype::Float16 => unsafe { mlx_sys::mlx_array_data_float16(c.as_ptr()) as *const u8 },
+        Dtype::Bfloat16 => unsafe { mlx_sys::mlx_array_data_bfloat16(c.as_ptr()) as *const u8 },
+        other => bail!("to_raw_bytes: unsupported dtype {other:?}"),
+    };
+    if ptr.is_null() {
+        bail!("to_raw_bytes: null data pointer after eval");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, nbytes) }.to_vec();
+    Ok((shape, dt, bytes))
+}
+
+/// Creates a new MLX array directly from contiguous raw bytes (Float16 / Float32 / Bfloat16).
+pub fn from_raw_bytes(bytes: &[u8], shape: &[i32], dt: Dtype) -> Result<Array> {
+    let elem_size = match dt {
+        Dtype::Float32 => 4usize,
+        Dtype::Float16 | Dtype::Bfloat16 => 2usize,
+        other => bail!("from_raw_bytes: unsupported dtype {other:?}"),
+    };
+    let expected: usize = shape.iter().map(|&d| d as usize).product::<usize>() * elem_size;
+    if bytes.len() != expected {
+        bail!("from_raw_bytes: byte length mismatch ({} vs expected {})", bytes.len(), expected);
+    }
+    let raw = unsafe {
+        mlx_sys::mlx_array_new_data(
+            bytes.as_ptr() as *const std::ffi::c_void,
+            shape.as_ptr(),
+            shape.len() as i32,
+            dt.into(),
+        )
+    };
+    if raw.ctx.is_null() {
+        bail!("mlx_array_new_data failed");
+    }
+    Ok(wrap(raw))
+}
+
 /// The GPU's recommended maximum working set in bytes (the largest wired limit MLX accepts).
 pub fn max_working_set() -> Option<usize> {
     // SAFETY: plain mlx-c queries on objects created and freed here.

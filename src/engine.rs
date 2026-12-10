@@ -6,6 +6,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use mlx_rs::{Array, Dtype, ops};
 
+use crate::kv_store::{self, FlashKvStore};
 use crate::model::cache::{MtpCache, Snapshot};
 use crate::model::{Cache, Logits, Model};
 use crate::mx::{self, concat, slice};
@@ -104,23 +105,50 @@ pub struct Session {
     /// state at the end of the last prompt: a follow-up turn resumes from it even when the
     /// re-encoded reply differs from the tokens that were generated
     snap: Option<(Snapshot, Option<Array>)>,
+    /// state at the shared `system + tools` boundary so sibling multi-agent sessions can branch
+    /// directly off the shared prefix in Hot RAM with zero re-prefill!
+    shared_snap: Option<(Snapshot, Option<Array>)>,
 }
 
 impl Session {
+    pub fn from_restored(cache: Cache, last_h: Option<Array>, mtp: Option<MtpCache>) -> Self {
+        let snap = if cache.pos > 0 { Some((cache.snapshot(), last_h.clone())) } else { None };
+        Self { cache, mtp, last_h, snap, shared_snap: None }
+    }
+
+    pub fn last_h(&self) -> Option<&Array> {
+        self.last_h.as_ref()
+    }
+
     /// Returns the number of tokens from `prompt` that this session can reuse without recomputation.
     pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
         let cached = self.cache.tokens.len();
+        let mut best = 0usize;
         if cached > 0 && cached < prompt.len() && prompt[..cached] == self.cache.tokens[..] {
-            return cached;
+            best = best.max(cached);
         }
         if let Some((snap, _)) = &self.snap {
             let p = snap.pos;
-            if p > 0 && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
-                return p;
+            if p > best && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
+                best = p;
             }
         }
-        0
+        if let Some((snap, _)) = &self.shared_snap {
+            let p = snap.pos;
+            if p > best && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
+                best = p;
+            }
+        }
+        best
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheTier {
+    #[default]
+    None,
+    HotRam,
+    ColdSsd,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +161,8 @@ pub struct GenParams {
 pub struct GenStats {
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub cache_tier: CacheTier,
+    pub ssd_restore_ms: f64,
     pub gen_tokens: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
@@ -192,6 +222,7 @@ impl Engine {
             mtp: if self.model.mtp.is_some() && speculative { Some(MtpCache::new(cfg)?) } else { None },
             last_h: None,
             snap: None,
+            shared_snap: None,
         })
     }
 
@@ -243,21 +274,64 @@ impl Engine {
         if cached > 0 && cached < prompt.len() && prompt[..cached] == s.cache.tokens[..] {
             return Ok(cached);
         }
-        if let Some((snap, h)) = &s.snap {
+        // Check `snap` (prompt_end) first, then `shared_snap` (system+tools boundary) — pick longest!
+        let mut best_snap: Option<(usize, bool)> = None;
+        if let Some((snap, _)) = &s.snap {
             let p = snap.pos;
             if p > 0 && p < prompt.len() && p <= cached && prompt[..p] == s.cache.tokens[..p] {
+                best_snap = Some((p, false));
+            }
+        }
+        if let Some((snap, _)) = &s.shared_snap {
+            let p = snap.pos;
+            if p > 0
+                && p < prompt.len()
+                && p <= cached
+                && prompt[..p] == s.cache.tokens[..p]
+                && best_snap.map_or(true, |(bp, _)| p > bp)
+            {
+                best_snap = Some((p, true));
+            }
+        }
+        if let Some((p, is_shared)) = best_snap {
+            if is_shared {
+                if let Some((snap, h)) = s.shared_snap.as_ref() {
+                    s.cache.restore(snap);
+                    if let Some(m) = s.mtp.as_mut() {
+                        m.truncate(p, self.model.cfg.kpool);
+                    }
+                    s.last_h = h.clone();
+                }
+            } else if let Some((snap, h)) = s.snap.as_ref() {
                 s.cache.restore(snap);
                 if let Some(m) = s.mtp.as_mut() {
                     m.truncate(p, self.model.cfg.kpool);
                 }
                 s.last_h = h.clone();
-                return Ok(p);
             }
+            return Ok(p);
         }
         if cached > 0 {
             *s = self.new_session_with(s.mtp.is_some())?;
         }
         Ok(0)
+    }
+
+    /// Finds the end of the leading `system` / `tools` header block in a Qwen4 chat prompt
+    /// (right after the `<|im_end|>\n` preceding the first `user` turn).
+    /// Returns `Some(pos)` when the shared prefix is substantial (>= 48 tokens) and leaves room for user input.
+    fn find_shared_prefix_boundary(&self, prompt: &[u32]) -> Option<usize> {
+        let user_prefix = self.tok.encode_scaffold_prefix("<|im_start|>user\n")?;
+        if user_prefix.is_empty() || prompt.len() < user_prefix.len() + 64 {
+            return None;
+        }
+        // Locate the first `<|im_start|>user\n` sequence in `prompt`.
+        let pos = prompt.windows(user_prefix.len()).position(|w| w == user_prefix.as_slice())?;
+        if pos >= 48 && pos + 8 < prompt.len() {
+            Some(pos)
+        } else {
+            None
+        }
     }
 
     /// Generates a completion of `prompt`, calling `on_token` for every new token.
@@ -267,14 +341,59 @@ impl Engine {
         s: &mut Session,
         prompt: &[u32],
         params: &GenParams,
+        on_token: impl FnMut(u32) -> Flow,
+    ) -> Result<GenStats> {
+        self.generate_with_kv(s, prompt, params, None, 0, on_token)
+    }
+
+    /// Like [`generate`], with optional `FlashKvStore` NVMe SSD checkpointing at both the shared
+    /// `system + tools` boundary (for multi-agent fanout) and `prompt_end` (for paused-agent wakeups).
+    pub fn generate_with_kv(
+        &self,
+        s: &mut Session,
+        prompt: &[u32],
+        params: &GenParams,
+        kv_store: Option<&FlashKvStore>,
+        model_sig: u64,
         mut on_token: impl FnMut(u32) -> Flow,
     ) -> Result<GenStats> {
         let mut st = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
         st.cached_tokens = self.reuse_prefix(s, prompt)?;
+        if st.cached_tokens > 0 {
+            st.cache_tier = CacheTier::HotRam;
+        }
 
         let t0 = Instant::now();
-        let logits = self.feed(s, &prompt[st.cached_tokens..], true)?.expect("logits");
+        let shared_split = self
+            .find_shared_prefix_boundary(prompt)
+            .filter(|&b| b > st.cached_tokens && b < prompt.len());
+
+        let logits = if let Some(split) = shared_split {
+            // Split prefill cleanly at the shared `system + tools` boundary (0 extra FLOPs) so we
+            // capture a reusable branch point for sibling subagents in both Hot RAM and Cold SSD!
+            let _ = self.feed(s, &prompt[st.cached_tokens..split], false)?;
+            s.shared_snap = Some((s.cache.snapshot(), s.last_h.clone()));
+            if let Some(store) = kv_store {
+                if store.is_enabled() && !store.contains_exact(&prompt[..split]) {
+                    if let Ok(ck) = kv_store::capture_state(model_sig, &s.cache, s.last_h.as_ref(), s.mtp.as_ref()) {
+                        store.store_async(ck);
+                    }
+                }
+            }
+            self.feed(s, &prompt[split..], true)?.expect("logits")
+        } else {
+            self.feed(s, &prompt[st.cached_tokens..], true)?.expect("logits")
+        };
+
         s.snap = Some((s.cache.snapshot(), s.last_h.clone()));
+        // Asynchronously persist the prompt_end checkpoint to Cold NVMe SSD when worth caching (>= 64 tok).
+        if let Some(store) = kv_store {
+            if store.is_enabled() && prompt.len() >= 64 && !store.contains_exact(prompt) {
+                if let Ok(ck) = kv_store::capture_state(model_sig, &s.cache, s.last_h.as_ref(), s.mtp.as_ref()) {
+                    store.store_async(ck);
+                }
+            }
+        }
         let mut sampler = Sampler::new(params.sampling.clone());
         let mut seen: Vec<u32> = Vec::new();
         let row = logits_row(&logits, 0)?;

@@ -45,9 +45,12 @@ struct Common {
     /// Max draft tokens per SamLookup suffix-automaton hit (default: 8)
     #[arg(long, global = true, default_value_t = 8)]
     sam_draft: usize,
-    /// Multi-session LRU prefix cache slots for serve/GUI (1-4, default: 3)
+    /// Multi-session LRU prefix cache slots in Hot RAM for serve/GUI (1-4, default: 3)
     #[arg(long, global = true, default_value_t = 3)]
     cache_slots: usize,
+    /// Cold NVMe SSD FlashKV cache budget in GB (0 = off, default: 4)
+    #[arg(long, global = true, default_value_t = 4)]
+    ssd_cache_gb: usize,
     /// Prefill chunk size
     #[arg(long, global = true, default_value_t = 512)]
     chunk: usize,
@@ -129,7 +132,7 @@ impl Common {
         p
     }
 
-    fn load(&self) -> Result<Engine> {
+    fn load_with_sig(&self) -> Result<(Engine, u64)> {
         let mf = ModelFiles::resolve(
             self.model_dir.as_deref(),
             self.model.as_deref(),
@@ -144,19 +147,27 @@ impl Common {
         eprintln!("loading {}", mf.model.display());
         let load_mtp = spec_mode.uses_mtp() && self.draft > 0;
         let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
+        let sig = qwen4::kv_store::model_fingerprint(&mf.model, &model.cfg, mf.ngram.is_some());
         let _ = qwen4::mx::pin_weights();
-        Ok(Engine {
-            model,
-            tok,
-            tok_path: mf.tokenizer,
-            opts: EngineOpts {
-                prefill_chunk: self.chunk,
-                draft: self.draft,
-                spec_mode,
-                sam_draft: self.sam_draft,
-                sam_min_match: 4,
+        Ok((
+            Engine {
+                model,
+                tok,
+                tok_path: mf.tokenizer,
+                opts: EngineOpts {
+                    prefill_chunk: self.chunk,
+                    draft: self.draft,
+                    spec_mode,
+                    sam_draft: self.sam_draft,
+                    sam_min_match: 4,
+                },
             },
-        })
+            sig,
+        ))
+    }
+
+    fn load(&self) -> Result<Engine> {
+        Ok(self.load_with_sig()?.0)
     }
 }
 
@@ -174,6 +185,7 @@ fn main() -> Result<()> {
             spec_mode,
             sam_draft: c.sam_draft,
             cache_slots: c.cache_slots.clamp(1, 4),
+            ssd_cache_gb: c.ssd_cache_gb,
             chunk: c.chunk,
             effort,
             max_tokens: c.max_tokens,
@@ -181,8 +193,18 @@ fn main() -> Result<()> {
         Cmd::Chat => chat(c, effort),
         Cmd::Run { prompt, raw } => run(c, effort, &prompt, raw),
         Cmd::Serve { host, port } => {
-            let engine = c.load()?;
-            qwen4::server::serve(engine, &host, port, c.sampling(effort), effort, c.max_tokens, c.cache_slots.clamp(1, 4))
+            let (engine, sig) = c.load_with_sig()?;
+            qwen4::server::serve(
+                engine,
+                &host,
+                port,
+                c.sampling(effort),
+                effort,
+                c.max_tokens,
+                c.cache_slots.clamp(1, 4),
+                c.ssd_cache_gb,
+                sig,
+            )
         }
         Cmd::Bench { prompt_len, n_gen } => bench(c, prompt_len, n_gen),
         Cmd::Selftest { kernels: true } => {

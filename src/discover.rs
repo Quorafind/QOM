@@ -28,6 +28,9 @@ pub struct AppPrefs {
     pub sam_draft: Option<usize>,
     #[serde(default)]
     pub cache_slots: Option<usize>,
+    /// Cold NVMe SSD FlashKV budget in GB (0 = disabled, default = 4)
+    #[serde(default)]
+    pub ssd_cache_gb: Option<usize>,
 }
 
 impl AppPrefs {

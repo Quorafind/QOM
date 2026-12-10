@@ -16,7 +16,7 @@
 - **零 GPU 占用的原生桌面 UI（cpui）**：CPU 软渲染界面，不与 MLX / Metal 争抢 GPU 队列与显存带宽；内置实时吞吐/MTP 接受率监控、一键复制地址与配置片段、内置流式对话测试、实时请求日志、拖拽切换模型。
 - **融合无损加速引擎（SamLookup + 原生 MTP + LRU 多会话缓存）**：
   - **SamLookup 后缀自动机**：O(1) 实时匹配对话与代码上下文，在代码改写、重构、JSON 场景单步爆发验证 4–12 个 token（零额外权重、100% 无损）；未命中时无缝回退至**原生 MTP 投机解码**（并采用延迟批量 MTP 同步，SAM 爆发期间零 MTP 开销）。
-  - **多会话 LRU 前缀缓存池（1–4 槽）**：Claude Code、Codex CLI 与内置对话测试交替请求互不清空 KV/GDN 状态。
+  - **FlashKV 多 Agent 分层 KV 引擎（Hot RAM + Cold NVMe SSD）**：参考 [MiniMax MFlashKV](https://github.com/MiniMax-AI/MFlashKV) 的冷热分层与 4 KiB 页对齐思路，内置 1–4 槽 Hot RAM LRU 池 + 异步 NVMe SSD 落盘（`~/Library/Caches/QOM/flashkv/`），并自动在共享 `System + Tools` 边界切分快照——子 Agent 首轮即命中共享前缀，被淘汰或重启后的暂停 Agent 几十毫秒无损恢复全量状态。
 - **极致调优的 MLX + Metal 4 内核**：
   - 全链路手写融合量化 GEMV / GEMM / MoE 专家内核（原生直读 IQ1_M…Q8_0 / BF16 / F32 GGUF，无需转换）；
   - 单次 kernel 启动的 Gated DeltaNet 递推、融合 QSA / RMSNorm / RoPE / SiLU-Mul、零分配 `FastKernel` 派发。
@@ -171,6 +171,7 @@ curl http://127.0.0.1:8080/v1/responses \
 | `src/discover.rs` | 本地模型解析、最近模型与偏好持久化（`prefs.json`）及 CLI 路径回退 |
 | `src/server.rs` | 三合一 Axum HTTP 网关（OpenAI Chat + Anthropic Messages + OpenAI Responses + SSE + Tool Calling） |
 | `src/tokenizer.rs` | Qwen4 分段编码与原生 `<tool_call>` / `<tool_response>` 编码解析 |
+| `src/kv_store.rs` | `FlashKV` 多 Agent 分层 KV 引擎（4 KiB 页对齐 NVMe SSD 异步落盘/恢复 + LRU 磁盘配额管理） |
 | `src/sam.rs` | 在线后缀自动机（`SamLookup`），O(1) 上下文最长后缀检索爆发草稿 |
 | `src/engine.rs` | Prefill / Decode / `SamLookup + MTP` 混合无损投机解码与前缀状态复用 |
 | `src/model/` | `qwen4exp` 完整前向（4 路 Hyper-Connection、GDN、QSA 稀疏注意力、256-top8 MoE、PLE、MTP 与回滚） |
@@ -185,7 +186,7 @@ curl http://127.0.0.1:8080/v1/responses \
 - 原生 CPU UI 框架：[cpui](https://cpui.io)（[DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)）
 - 模型权重与分词器：[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - 底层框架：[Apple MLX](https://github.com/ml-explore/mlx) · [mlx-rs](https://github.com/oxideai/mlx-rs)
-- 社区同类灵感参考：[srbryers/sinter](https://github.com/srbryers/sinter) · [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) · [oMLX](https://omlx.ai) · [panbanda/higgs](https://github.com/panbanda/higgs) · [Pushkinist/rMLX](https://github.com/Pushkinist/rMLX) · [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve)
+- 社区同类灵感参考：[MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) · [srbryers/sinter](https://github.com/srbryers/sinter) · [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) · [oMLX](https://omlx.ai) · [panbanda/higgs](https://github.com/panbanda/higgs) · [Pushkinist/rMLX](https://github.com/Pushkinist/rMLX) · [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve)
 
 ## License
 

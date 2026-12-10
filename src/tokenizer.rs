@@ -137,6 +137,13 @@ impl Tok {
         Ok(v)
     }
 
+    /// Encodes a short protocol scaffold marker (e.g. `"<|im_start|>user\n"`) with special tokens enabled.
+    pub fn encode_scaffold_prefix(&self, text: &str) -> Option<Vec<u32>> {
+        let mut v = Vec::new();
+        self.sp(&mut v, text).ok()?;
+        Some(v)
+    }
+
     /// Token ids for a whole conversation, with the generation prompt appended.
     pub fn encode_chat(&self, messages: &[Message], effort: Effort) -> Result<Vec<u32>> {
         self.encode_chat_with_tools(messages, effort, &[])

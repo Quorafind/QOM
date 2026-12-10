@@ -23,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::{Engine, Flow, GenParams, GenStats, Session, SpecMode};
+use crate::engine::{CacheTier, Engine, Flow, GenParams, GenStats, Session, SpecMode};
+use crate::kv_store::{self, FlashKvStore};
 use crate::sampler::SamplingParams;
 use crate::tokenizer::{Effort, Message, StreamDecoder, ToolCall, ToolDef, parse_tool_call_body};
 
@@ -44,6 +45,8 @@ pub struct RequestLog {
     pub endpoint: String,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub cache_tier: CacheTier,
+    pub ssd_restore_ms: f64,
     pub gen_tokens: usize,
     pub prefill_tps: f64,
     pub decode_tps: f64,
@@ -72,6 +75,12 @@ pub struct Telemetry {
     pub sam_draft: usize,
     pub cache_slots: usize,
     pub active_cache_slots: usize,
+    pub ssd_cache_gb: usize,
+    pub ssd_entries: usize,
+    pub ssd_used_bytes: u64,
+    pub ram_cache_hits: u64,
+    pub ssd_cache_hits: u64,
+    pub last_ssd_restore_ms: f64,
     pub effort: Effort,
     pub total_requests: u64,
     pub active_endpoint: Option<String>,
@@ -84,6 +93,7 @@ pub struct Telemetry {
     pub last_mtp_drafted: usize,
     pub last_tokens_per_step: f64,
     pub last_cached_tokens: usize,
+    pub last_cache_tier: CacheTier,
     pub last_prompt_tokens: usize,
     pub last_gen_tokens: usize,
     pub logs: VecDeque<RequestLog>,
@@ -106,6 +116,12 @@ impl Default for Telemetry {
             sam_draft: 8,
             cache_slots: 3,
             active_cache_slots: 0,
+            ssd_cache_gb: 4,
+            ssd_entries: 0,
+            ssd_used_bytes: 0,
+            ram_cache_hits: 0,
+            ssd_cache_hits: 0,
+            last_ssd_restore_ms: 0.0,
             effort: Effort::High,
             total_requests: 0,
             active_endpoint: None,
@@ -118,6 +134,7 @@ impl Default for Telemetry {
             last_mtp_drafted: 0,
             last_tokens_per_step: 1.0,
             last_cached_tokens: 0,
+            last_cache_tier: CacheTier::None,
             last_prompt_tokens: 0,
             last_gen_tokens: 0,
             logs: VecDeque::with_capacity(64),
@@ -185,9 +202,19 @@ pub struct RunningServer {
     defaults: SamplingParams,
     default_effort: Effort,
     max_tokens: usize,
+    kv_store: Option<FlashKvStore>,
 }
 
 impl RunningServer {
+    pub fn clear_ssd_cache(&self) {
+        if let Some(kv) = &self.kv_store {
+            kv.clear_all();
+        }
+    }
+
+    pub fn ssd_stats(&self) -> Option<kv_store::FlashKvStats> {
+        self.kv_store.as_ref().map(|kv| kv.stats())
+    }
     /// Submits a local chat job directly to the engine (used by the built-in CPUI playground).
     pub fn submit_local_chat(
         &self,
@@ -1457,45 +1484,114 @@ struct PrefixSlot {
     last_used: u64,
 }
 
-/// Multi-session LRU prefix cache pool: keeps up to `max_slots` independent KV/GDN/PLE states
-/// resident so alternating clients (e.g. Claude Code, Codex CLI, cpui Playground) never wipe each
-/// other's prompt cache.
+/// Multi-Agent Tiered Prefix Cache (`Hot RAM LRU Pool` + `Cold NVMe SSD FlashKV`).
+///
+/// Inspired by MiniMax `MFlashKV`:
+/// - Active agents stay hot in RAM (1–4 slots, zero-copy instant prefix reuse).
+/// - Evicted agents & shared `system + tools` prefixes asynchronously offload to 4 KiB-aligned
+///   `.fkv` snapshots on NVMe SSD so paused subagents wake up in ~20-35 ms instead of re-prefilling.
 struct PrefixPool {
     slots: Vec<PrefixSlot>,
     max_slots: usize,
     tick: u64,
+    kv_store: FlashKvStore,
+    model_sig: u64,
 }
 
 impl PrefixPool {
-    fn new(max_slots: usize) -> Self {
-        Self { slots: Vec::new(), max_slots: max_slots.max(1), tick: 0 }
+    fn new(max_slots: usize, kv_store: FlashKvStore, model_sig: u64) -> Self {
+        Self { slots: Vec::new(), max_slots: max_slots.max(1), tick: 0, kv_store, model_sig }
     }
 
     fn active_slots(&self) -> usize {
         self.slots.iter().filter(|s| !s.session.cache.tokens.is_empty()).count()
     }
 
-    /// Picks the slot with the longest reusable prefix match for `prompt`.
-    /// If none matches and capacity remains, allocates a fresh slot; otherwise recycles the LRU slot.
-    fn acquire(&mut self, engine: &Engine, prompt: &[u32]) -> Result<usize> {
+    fn offload_slot(&self, s: &Session) {
+        if !self.kv_store.is_enabled() || s.cache.pos < 64 || s.cache.tokens.len() < s.cache.pos {
+            return;
+        }
+        let toks = &s.cache.tokens[..s.cache.pos];
+        if self.kv_store.contains_exact(toks) {
+            return;
+        }
+        if let Ok(ck) = kv_store::capture_state(self.model_sig, &s.cache, s.last_h(), s.mtp.as_ref()) {
+            self.kv_store.store_async(ck);
+        }
+    }
+
+    /// Acquires the optimal slot for `prompt`, checking BOTH Hot RAM slots AND Cold NVMe SSD `FlashKV`.
+    /// Returns `(slot_idx, restored_from_ssd_ms)`.
+    fn acquire(&mut self, engine: &Engine, prompt: &[u32]) -> Result<(usize, Option<f64>)> {
         self.tick += 1;
-        let mut best: Option<(usize, usize)> = None;
+
+        // 1. Best match in Hot RAM
+        let mut ram_best: Option<(usize, usize, bool)> = None;
         for (i, slot) in self.slots.iter().enumerate() {
             let m = slot.session.reusable_prefix_len(prompt);
-            if m > 0 && best.map_or(true, |(_, bm)| m > bm) {
-                best = Some((i, m));
+            let is_exact_end = m == slot.session.cache.tokens.len();
+            if m > 0 && ram_best.map_or(true, |(_, bm, _)| m > bm) {
+                ram_best = Some((i, m, is_exact_end));
             }
         }
-        if let Some((idx, _)) = best {
-            self.slots[idx].last_used = self.tick;
-            return Ok(idx);
+        let ram_len = ram_best.map_or(0, |(_, m, _)| m);
+
+        // 2. Best match in Cold NVMe SSD FlashKV
+        let ssd_best = self.kv_store.find_longest_prefix(prompt);
+        let ssd_len = ssd_best.as_ref().map_or(0, |(m, _)| *m);
+
+        // Prefer Cold SSD when:
+        // (a) SSD has a strictly longer prefix match than Hot RAM (e.g., an evicted agent waking up!), OR
+        // (b) SSD matches the exact same shared prefix as a Hot RAM slot that holds another agent's
+        //     longer turn, AND we have a free slot (so both agents stay hot in RAM concurrently!).
+        let branch_into_free_slot = ssd_len > 0
+            && ssd_len == ram_len
+            && ram_best.is_some_and(|(_, _, exact)| !exact)
+            && self.slots.len() < self.max_slots;
+
+        if ssd_len > ram_len || branch_into_free_slot {
+            if let Some((_, path)) = ssd_best {
+                let t0 = std::time::Instant::now();
+                let want_mtp = engine.opts.spec_mode.uses_mtp() && engine.opts.draft > 0;
+                if let Ok((cache, last_h, mtp)) =
+                    kv_store::restore_state_from_file(&path, &engine.model.cfg, want_mtp)
+                {
+                    let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let restored = Session::from_restored(cache, last_h, mtp);
+                    let idx = if self.slots.len() < self.max_slots {
+                        self.slots.push(PrefixSlot { session: restored, last_used: self.tick });
+                        self.slots.len() - 1
+                    } else {
+                        let lru = self
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        // Asynchronously offload the evicted agent to Cold NVMe SSD before replacing!
+                        self.offload_slot(&self.slots[lru].session);
+                        self.slots[lru].session = restored;
+                        self.slots[lru].last_used = self.tick;
+                        lru
+                    };
+                    return Ok((idx, Some(restore_ms)));
+                }
+            }
         }
+
+        // 3. Hot RAM hit
+        if let Some((idx, _, _)) = ram_best {
+            self.slots[idx].last_used = self.tick;
+            return Ok((idx, None));
+        }
+
+        // 4. Cold miss: allocate free slot or evict LRU slot (offloading evicted agent to SSD first!)
         if self.slots.len() < self.max_slots {
             let s = engine.new_session()?;
             self.slots.push(PrefixSlot { session: s, last_used: self.tick });
-            return Ok(self.slots.len() - 1);
+            return Ok((self.slots.len() - 1, None));
         }
-        // Evict least-recently-used slot.
         let lru = self
             .slots
             .iter()
@@ -1503,8 +1599,9 @@ impl PrefixPool {
             .min_by_key(|(_, s)| s.last_used)
             .map(|(i, _)| i)
             .unwrap_or(0);
+        self.offload_slot(&self.slots[lru].session);
         self.slots[lru].last_used = self.tick;
-        Ok(lru)
+        Ok((lru, None))
     }
 
     fn reset_slot(&mut self, engine: &Engine, idx: usize) -> Result<()> {
@@ -1521,8 +1618,17 @@ fn engine_loop(
     jobs: std_mpsc::Receiver<Job>,
     telemetry: Option<SharedTelemetry>,
     cache_slots: usize,
+    kv_store: FlashKvStore,
+    model_sig: u64,
 ) {
-    let mut pool = PrefixPool::new(cache_slots);
+    let mut pool = PrefixPool::new(cache_slots, kv_store.clone(), model_sig);
+    if let Some(t) = &telemetry {
+        let ks = kv_store.stats();
+        t.update(|s| {
+            s.ssd_entries = ks.entries;
+            s.ssd_used_bytes = ks.total_bytes;
+        });
+    }
     if let Err(e) = pool.acquire(&engine, &[]) {
         eprintln!("failed to create a session: {e:#}");
         if let Some(t) = &telemetry {
@@ -1535,8 +1641,8 @@ fn engine_loop(
             let ep = job.endpoint.clone();
             t.update(|s| s.active_endpoint = Some(ep));
         }
-        let slot_idx = match pool.acquire(&engine, &job.prompt) {
-            Ok(idx) => idx,
+        let (slot_idx, ssd_restore_ms) = match pool.acquire(&engine, &job.prompt) {
+            Ok(v) => v,
             Err(e) => {
                 let _ = job.tx.send(Piece::Error(format!("{e:#}")));
                 continue;
@@ -1567,7 +1673,7 @@ fn engine_loop(
             ok
         };
 
-        let res = engine.generate(session, &job.prompt, &job.params, |id| {
+        let res = engine.generate_with_kv(session, &job.prompt, &job.params, Some(&kv_store), model_sig, |id| {
             if id == tok.think_close && in_think {
                 in_think = false;
                 return Flow::Continue;
@@ -1653,9 +1759,22 @@ fn engine_loop(
             let _ = emit_tool_buf(&mut tool_buf, &tx);
         }
         match res {
-            Ok(stats) => {
+            Ok(mut stats) => {
+                if let Some(ms) = ssd_restore_ms {
+                    stats.cache_tier = CacheTier::ColdSsd;
+                    stats.ssd_restore_ms = ms;
+                }
+                // Offload full post-turn state asynchronously so multi-agent continuations survive eviction/restarts.
+                pool.offload_slot(&pool.slots[slot_idx].session);
+
                 let mtp_pct = (stats.drafted > 0).then(|| 100.0 * stats.accepted as f64 / stats.drafted as f64);
                 let active_slots = pool.active_slots();
+                let ks = kv_store.stats();
+                let tier_note = match stats.cache_tier {
+                    CacheTier::ColdSsd => format!("SSD {:.1}ms", stats.ssd_restore_ms),
+                    CacheTier::HotRam => "RAM".into(),
+                    CacheTier::None => "cold".into(),
+                };
                 let mut spec_note = String::new();
                 if stats.sam_drafted > 0 {
                     spec_note.push_str(&format!(" | SAM {}/{}", stats.sam_accepted, stats.sam_drafted));
@@ -1669,10 +1788,11 @@ fn engine_loop(
                     ));
                 }
                 eprintln!(
-                    "[{}] prompt {} (+{} cached, slot {}/{}) | gen {} | prefill {:.0} tok/s | decode {:.1} tok/s ({:.2} tok/step){}",
+                    "[{}] prompt {} (+{} cached via {}, slot {}/{}) | gen {} | prefill {:.0} tok/s | decode {:.1} tok/s ({:.2} tok/step){}",
                     job.endpoint,
                     stats.prompt_tokens - stats.cached_tokens,
                     stats.cached_tokens,
+                    tier_note,
                     slot_idx + 1,
                     pool.max_slots,
                     stats.gen_tokens,
@@ -1687,6 +1807,8 @@ fn engine_loop(
                         endpoint: job.endpoint.clone(),
                         prompt_tokens: stats.prompt_tokens,
                         cached_tokens: stats.cached_tokens,
+                        cache_tier: stats.cache_tier,
+                        ssd_restore_ms: stats.ssd_restore_ms,
                         gen_tokens: stats.gen_tokens,
                         prefill_tps: stats.prefill_tps(),
                         decode_tps: stats.decode_tps(),
@@ -1702,6 +1824,15 @@ fn engine_loop(
                         s.active_endpoint = None;
                         s.total_requests += 1;
                         s.active_cache_slots = active_slots;
+                        s.ssd_entries = ks.entries;
+                        s.ssd_used_bytes = ks.total_bytes;
+                        match stats.cache_tier {
+                            CacheTier::HotRam => s.ram_cache_hits += 1,
+                            CacheTier::ColdSsd => s.ssd_cache_hits += 1,
+                            CacheTier::None => {}
+                        }
+                        s.last_ssd_restore_ms = stats.ssd_restore_ms;
+                        s.last_cache_tier = stats.cache_tier;
                         s.last_prefill_tps = log.prefill_tps;
                         s.last_decode_tps = log.decode_tps;
                         s.last_mtp_accept_pct = log.mtp_accept_pct;
@@ -1735,6 +1866,8 @@ fn engine_loop(
                             endpoint: job.endpoint.clone(),
                             prompt_tokens: 0,
                             cached_tokens: 0,
+                            cache_tier: CacheTier::None,
+                            ssd_restore_ms: 0.0,
                             gen_tokens: 0,
                             prefill_tps: 0.0,
                             decode_tps: 0.0,
@@ -1795,6 +1928,7 @@ pub fn start_http_server(
     effort: Effort,
     max_tokens: usize,
     telemetry: SharedTelemetry,
+    kv_store: FlashKvStore,
 ) -> Result<(RunningServer, EngineJobs)> {
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let tok = Arc::new(crate::tokenizer::Tok::load(tok_path)?);
@@ -1847,7 +1981,15 @@ pub fn start_http_server(
         s.effort = effort;
     });
 
-    let srv = RunningServer { jobs: jtx, tok, shutdown_http: Some(shut_tx), defaults, default_effort: effort, max_tokens };
+    let srv = RunningServer {
+        jobs: jtx,
+        tok,
+        shutdown_http: Some(shut_tx),
+        defaults,
+        default_effort: effort,
+        max_tokens,
+        kv_store: Some(kv_store),
+    };
     Ok((srv, EngineJobs(jrx)))
 }
 
@@ -1857,8 +1999,10 @@ pub fn run_engine_on_current_thread(
     jobs: EngineJobs,
     telemetry: SharedTelemetry,
     cache_slots: usize,
+    kv_store: FlashKvStore,
+    model_sig: u64,
 ) {
-    engine_loop(engine, jobs.0, Some(telemetry), cache_slots);
+    engine_loop(engine, jobs.0, Some(telemetry), cache_slots, kv_store, model_sig);
 }
 
 /// Blocking CLI `qwen4 serve`: serves all 3 APIs on `host:port` and runs MLX on the calling thread.
@@ -1870,6 +2014,8 @@ pub fn serve(
     effort: Effort,
     max_tokens: usize,
     cache_slots: usize,
+    ssd_cache_gb: usize,
+    model_sig: u64,
 ) -> Result<()> {
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let tok = Arc::new(crate::tokenizer::Tok::load(&engine.tok_path)?);
@@ -1882,6 +2028,12 @@ pub fn serve(
         max_tokens,
         responses_store: Arc::new(Mutex::new(HashMap::new())),
     };
+    let kv_store = FlashKvStore::open(
+        kv_store::default_cache_dir(),
+        model_sig,
+        (ssd_cache_gb as u64) * (1024 * 1024 * 1024),
+    );
+    let ks = kv_store.stats();
     let addr = format!("{host}:{port}");
     std::thread::Builder::new()
         .name("http".into())
@@ -1894,11 +2046,17 @@ pub fn serve(
                 eprintln!("  • OpenAI Chat:      http://{addr}/v1/chat/completions");
                 eprintln!("  • Anthropic:        http://{addr}/v1/messages");
                 eprintln!("  • OpenAI Responses: http://{addr}/v1/responses");
-                eprintln!("  • Prefix Cache:     {} LRU slots", cache_slots.max(1));
+                eprintln!(
+                    "  • FlashKV Engine:   {} Hot RAM slots + {} GB NVMe SSD ({} warm snapshots, {:.1} MB)",
+                    cache_slots.max(1),
+                    ssd_cache_gb,
+                    ks.entries,
+                    ks.total_bytes as f64 / 1e6,
+                );
                 axum::serve(listener, app).await.expect("server");
             });
         })?;
-    engine_loop(engine, jrx, None, cache_slots);
+    engine_loop(engine, jrx, None, cache_slots, kv_store, model_sig);
     Ok(())
 }
 
