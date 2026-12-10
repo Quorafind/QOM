@@ -2375,6 +2375,7 @@ pub fn serve(
     let tok = Arc::new(crate::tokenizer::Tok::load(&engine.tok_path)?);
     let has_vision = engine.vision.is_some();
     let has_dflash2 = engine.dflash2.is_some();
+    let spec_mode = engine.opts.spec_mode;
     let kv_quant_str = engine.opts.kv_quant.as_str();
     let max_ctx = engine.opts.max_ctx;
     let state = AppState {
@@ -2420,7 +2421,18 @@ pub fn serve(
                 );
                 eprintln!(
                     "  • DFlash2 Drafter:  {}",
-                    if has_dflash2 { "ENABLED (5-layer block diffusion, 7 parallel drafts/step)" } else { "disabled (no dflash2/ folder found)" }
+                    if has_dflash2 {
+                        "ENABLED (5-layer block diffusion, adaptive 2-7 drafts/step)"
+                    } else if !spec_mode.uses_dflash2() {
+                        match spec_mode {
+                            SpecMode::Off => "disabled (--spec off)",
+                            SpecMode::Mtp => "disabled (--spec mtp)",
+                            SpecMode::Sam => "disabled (--spec sam)",
+                            _ => "disabled",
+                        }
+                    } else {
+                        "disabled (no dflash2/ folder found)"
+                    }
                 );
                 axum::serve(listener, app).await.expect("server");
             });

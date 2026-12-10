@@ -61,7 +61,7 @@ struct Common {
     /// 2-3 is faster on code and math
     #[arg(long, global = true, default_value_t = 1)]
     draft: usize,
-    /// Speculative decoding mode: off, mtp, sam, hybrid (default: hybrid = SamLookup + MTP)
+    /// Speculative decoding mode: off, mtp, sam, dflash2, hybrid (default: hybrid = SamLookup + DFlash2/MTP)
     #[arg(long, global = true, default_value = "hybrid")]
     spec: String,
     /// Max draft tokens per SamLookup suffix-automaton hit (default: 8)
@@ -183,7 +183,7 @@ impl Common {
                 None => None,
             }
         };
-        let load_mtp = spec_mode.uses_mtp() && self.draft > 0 && dflash2.is_none();
+        let load_mtp = spec_mode.uses_mtp() && self.draft > 0;
         let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
         let vision = if self.no_vision {
             None

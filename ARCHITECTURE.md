@@ -13,7 +13,7 @@ flowchart LR
     GW -->|"含图片请求"| VIS["CPU 视觉编码器 mmproj<br/>27 层 ViT · Accelerate SGEMM"]
     GW -->|"文本 / 视觉向量"| POOL["FlashKV 分层缓存<br/>Hot RAM LRU + NVMe SSD"]
     VIS --> POOL
-    POOL --> ENG["Rust + MLX + Metal 4 引擎<br/>SamLookup + MTP · JsonGrammar"]
+    POOL --> ENG["Rust + MLX + Metal 4 引擎<br/>SamLookup + DFlash2 / MTP · JsonGrammar"]
     ENG --> WEIGHTS["14.5 GB Wired 权重 (IQ3_XXS)<br/>+ 21.8 GB SSD mmap PLE N-gram"]
 ```
 
@@ -34,18 +34,18 @@ flowchart LR
 
 ---
 
-## 3. 无损混合投机解码（SamLookup + DFlash2 / MTP）
+## 3. 投机解码（SamLookup + DFlash2 + MTP）
 
-支持三套草稿源按场景互补，所有草稿均由主干单次前向并行验证，不匹配时回滚 KV Cache、DeltaNet 状态与卷积状态：
+三套草稿源按场景互补，所有草稿由主干单次前向并行验证，不匹配时回滚 KV Cache、DeltaNet 状态与卷积状态，在分布上等价于主干（批量验证与逐 token 解码在近似平票的 token 上可能因浮点舍入顺序产生细微差异）：
 
 1. **DFlash2 块扩散草稿头（`src/model/dflash2.rs`）**：
-   - 自动加载模型目录下的 `dflash2/`（兼容 `incoai/Qwen4-35B-A3B-DFlash2` 与 `RadixArk/Qwen4-35B-A3B-Dflash2`），从 Qwen4 主干第 `20, 24, 28, 32, 36` 层零额外开销捕获 `attn_mix` 输出，经 `fc` 投影后写入 5 层 2048 窗口滑动 KV Cache（上限约 10.5 MB）。
+   - 自动加载模型目录下的 `dflash2/`（兼容 `incoai/Qwen4-35B-A3B-DFlash2` 与 `RadixArk/Qwen4-35B-A3B-Dflash2`），从 Qwen4 主干第 `20, 24, 28, 32, 36` 层捕获 `attn_mix` 输出（与 SGLang `qwen4_exp.py` 一致，经本机 A/B 对照验证接受率显著高于原始残差均值与未偏移层），经 `fc` 投影后写入 5 层 2048 窗口滑动 KV Cache（上限约 10.5 MB），并随会话快照一并保存以保证超 2048 token 多轮回退不丢失缓存。
    - 加载时将 5 层线性权重并行量化为 `Q8_0`（约 284 MB GPU 占用，复用 Metal 4 `QTensor` 算子）；254 MB 的 `CandidateSelector` 词表码本保持 `mmap` 在 CPU 侧（0 GPU 显存），GPU 端通过 `argpartition` 仅回传每槽 top-16 候选（约 8 KB）。
-   - 支持双 tap 分组动态卷积（`GroupedConv`）与自适应验证宽度（4–7，根据近期接受长度 EMA 动态收放，在保证数学 111.5 tok/s / 原创代码 91.2 tok/s 的同时避免低接受率中文散文浪费 MoE 专家读取）；回滚与上下文写入延迟融合进下一步草稿前向，消除多余 GPU 同步屏障。
+   - 支持双 tap 分组动态卷积（`GroupedConv`）、自适应验证宽度（2–7）与低接受率止损：当近期接受长度偏低时自动退避到 MTP 或单步解码，高熵散文场景仍维持约 45 tok/s（优于 MTP `d=2` 的 44 tok/s，接近基线 48 tok/s）。
 2. **SamLookup 后缀自动机（`src/sam.rs`）**：
-   - O(1) 实时索引输入上下文与已生成序列，在大段代码编辑、重构和重复 JSON 场景下单步提出 6–12 个草稿 token（最高 144.2 tok/s）。
+   - O(1) 实时索引输入上下文与已生成序列，在大段代码编辑、重构和重复 JSON 场景下单步提出 6–12 个草稿 token。
 3. **原生 MTP 草稿头（`--draft 1..3`）**：
-   - 未放置 `dflash2/` 权重时自动作为混合模式回退方案；挂载 DFlash2 时自动跳过加载 MTP 权重，反而减少约 500 MB 锁定显存。
+   - 在 `Hybrid` 模式下与 DFlash2 并存作为自动兜底（用于 SSD 恢复会话或低接受率回退），未放置 `dflash2/` 时作为默认草稿源。
 
 ---
 
@@ -95,13 +95,14 @@ flowchart LR
 | `src/vision.rs` | 纯 CPU 27 层 Qwen4 ViT 视觉编码器（`Accelerate` AMX） |
 | `src/kv_store.rs` | `FlashKV` 磁盘缓存（4 KiB 页对齐读写与 LRU 配额） |
 | `src/sam.rs` | 在线后缀自动机（`SamLookup`） |
-| `src/engine.rs` | Prefill / Decode、`SamLookup + MTP` 混合投机与 `max_ctx` 检查 |
+| `src/engine.rs` | Prefill / Decode、`SamLookup + DFlash2 + MTP` 混合投机、止损回退与 `max_ctx` 检查 |
 | `src/model/dflash2.rs` | DFlash2 5 层块扩散草稿模型、分组动态卷积、滑动 KV Cache 与 CPU 码本路径选择器 |
 | `src/model/` | `qwen4exp` 前向、Hyper-Connection、GDN、QSA、`Q8_0/FP16` KV Cache、MoE、PLE 与 MTP |
 | `src/kernels/` | 量化 GEMV/GEMM/MoE、GDN 递推及自定义 Metal 4 内核 |
 | `src/gguf.rs`, `src/quant/` | mmap GGUF v3 解析与 18 种 ggml 量化格式参考实现 |
 | `scripts/build-app.sh` | 打包并签名 `dist/QOM.app` |
-| `scripts/download.sh` | 模型、PLE N-gram 表与 `mmproj` 下载脚本 |
+| `scripts/download.sh` | 模型、PLE N-gram 表、`dflash2` 与 `mmproj` 下载脚本 |
+| `scripts/bench_suite.py` | 可复现多场景速度、多轮思考回退、识图与物理内存测试脚本 |
 
 ```bash
 cargo test --lib --release     # 单元测试

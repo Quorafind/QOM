@@ -316,7 +316,7 @@ impl QwenApp {
                     } else {
                         None
                     };
-                    let load_mtp = spec_mode.uses_mtp() && draft > 0 && dflash2.is_none();
+                    let load_mtp = spec_mode.uses_mtp() && draft > 0;
                     let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
                     let vision = match mf.mmproj.as_deref() {
                         Some(p) => match VisionEncoder::load(p) {

@@ -167,6 +167,7 @@ struct DraftLayer {
 }
 
 /// Sliding-window KV cache for one session's DFlash2 drafter (<= 10.5 MB even at 128K context!).
+#[derive(Clone)]
 pub struct DFlash2Cache {
     /// Trunk position corresponding to the start of the stored sliding window.
     pub start_pos: usize,

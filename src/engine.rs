@@ -127,16 +127,16 @@ pub struct Session {
     /// trunk residual of the last processed position, [1, hc*D] (the MTP head's next h)
     last_h: Option<Array>,
     /// state at the end of the last prompt: a follow-up turn resumes from it even when the
-    /// re-encoded reply differs from the tokens that were generated
-    snap: Option<(Snapshot, Option<Array>)>,
+    /// re-encoded reply differs from the tokens that were generated (includes DFlash2 KV snapshot)
+    snap: Option<(Snapshot, Option<Array>, Option<DFlash2Cache>)>,
     /// state at the shared `system + tools` boundary so sibling multi-agent sessions can branch
     /// directly off the shared prefix in Hot RAM with zero re-prefill!
-    shared_snap: Option<(Snapshot, Option<Array>)>,
+    shared_snap: Option<(Snapshot, Option<Array>, Option<DFlash2Cache>)>,
 }
 
 impl Session {
     pub fn from_restored(cache: Cache, last_h: Option<Array>, mtp: Option<MtpCache>) -> Self {
-        let snap = if cache.pos > 0 { Some((cache.snapshot(), last_h.clone())) } else { None };
+        let snap = if cache.pos > 0 { Some((cache.snapshot(), last_h.clone(), None)) } else { None };
         Self { cache, mtp, dflash: None, last_h, snap, shared_snap: None }
     }
 
@@ -151,13 +151,13 @@ impl Session {
         if cached > 0 && cached < prompt.len() && prompt[..cached] == self.cache.tokens[..] {
             best = best.max(cached);
         }
-        if let Some((snap, _)) = &self.snap {
+        if let Some((snap, _, _)) = &self.snap {
             let p = snap.pos;
             if p > best && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
                 best = p;
             }
         }
-        if let Some((snap, _)) = &self.shared_snap {
+        if let Some((snap, _, _)) = &self.shared_snap {
             let p = snap.pos;
             if p > best && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
                 best = p;
@@ -351,13 +351,13 @@ impl Engine {
         }
         // Check `snap` (prompt_end) first, then `shared_snap` (system+tools boundary) — pick longest!
         let mut best_snap: Option<(usize, bool)> = None;
-        if let Some((snap, _)) = &s.snap {
+        if let Some((snap, _, _)) = &s.snap {
             let p = snap.pos;
             if p > 0 && p < prompt.len() && p <= cached && prompt[..p] == s.cache.tokens[..p] {
                 best_snap = Some((p, false));
             }
         }
-        if let Some((snap, _)) = &s.shared_snap {
+        if let Some((snap, _, _)) = &s.shared_snap {
             let p = snap.pos;
             if p > 0
                 && p < prompt.len()
@@ -369,26 +369,21 @@ impl Engine {
             }
         }
         if let Some((p, is_shared)) = best_snap {
-            if is_shared {
-                if let Some((snap, h)) = s.shared_snap.as_ref() {
-                    s.cache.restore(snap);
-                    if let Some(m) = s.mtp.as_mut() {
-                        m.truncate(p, self.model.cfg.kpool);
-                    }
-                    if let Some(dc) = s.dflash.as_mut() {
-                        dc.truncate(p);
-                    }
-                    s.last_h = h.clone();
-                }
-            } else if let Some((snap, h)) = s.snap.as_ref() {
+            let chosen = if is_shared { s.shared_snap.as_ref() } else { s.snap.as_ref() };
+            if let Some((snap, h, saved_df)) = chosen {
+                let saved_df = saved_df.clone();
+                let h = h.clone();
                 s.cache.restore(snap);
                 if let Some(m) = s.mtp.as_mut() {
                     m.truncate(p, self.model.cfg.kpool);
                 }
-                if let Some(dc) = s.dflash.as_mut() {
-                    dc.truncate(p);
+                if let Some(df_snap) = saved_df {
+                    // Restores exact DFlash2 sliding-window KV at `p` even after a >2048-token turn!
+                    s.dflash = Some(df_snap);
+                } else if let Some(dc) = s.dflash.as_mut() {
+                    let _ = dc.truncate(p);
                 }
-                s.last_h = h.clone();
+                s.last_h = h;
             }
             return Ok(p);
         }
@@ -469,7 +464,7 @@ impl Engine {
             // Never reuse a KV prefix that contains `<|image_pad|>` tokens from a different image!
             let reusable = self.reuse_prefix(s, prompt)?;
             if reusable > 0 && prompt[..reusable].contains(&img_tok) {
-                *s = self.new_session_with(s.mtp.is_some())?;
+                *s = self.new_session_with(s.mtp.is_some() || s.dflash.is_some())?;
                 st.cached_tokens = 0;
             } else {
                 st.cached_tokens = reusable;
@@ -490,7 +485,7 @@ impl Engine {
             // Split prefill cleanly at the shared `system + tools` boundary (0 extra FLOPs) so we
             // capture a reusable branch point for sibling subagents in both Hot RAM and Cold SSD!
             let _ = self.feed(s, &prompt[st.cached_tokens..split], false, None)?;
-            s.shared_snap = Some((s.cache.snapshot(), s.last_h.clone()));
+            s.shared_snap = Some((s.cache.snapshot(), s.last_h.clone(), s.dflash.clone()));
             if let Some(store) = kv_store {
                 if store.is_enabled() && !store.contains_exact(&prompt[..split]) {
                     if let Ok(ck) = kv_store::capture_state(model_sig, &s.cache, s.last_h.as_ref(), s.mtp.as_ref()) {
@@ -506,7 +501,7 @@ impl Engine {
         };
 
         if !has_images {
-            s.snap = Some((s.cache.snapshot(), s.last_h.clone()));
+            s.snap = Some((s.cache.snapshot(), s.last_h.clone(), s.dflash.clone()));
             // Asynchronously persist the prompt_end checkpoint to Cold NVMe SSD when worth caching (>= 64 tok).
             if let Some(store) = kv_store {
                 if store.is_enabled() && prompt.len() >= 64 && !store.contains_exact(prompt) {
@@ -580,7 +575,8 @@ impl Engine {
         let use_dflash = self.dflash2.is_some()
             && self.opts.spec_mode.uses_dflash2()
             && s.dflash.as_ref().is_some_and(|dc| dc.pos == s.cache.pos);
-        let use_mtp = !use_dflash && s.mtp.is_some() && self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
+        // Keep MTP enabled as a live fallback in Hybrid mode (for SSD-restored sessions AND low-acceptance stop-loss!).
+        let use_mtp = s.mtp.is_some() && self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
 
         if use_sam || use_dflash || use_mtp {
             let sam = if use_sam {
@@ -670,10 +666,17 @@ impl Engine {
             if d.is_empty() || (with_dflash && d.len() < 6) { None } else { Some(d) }
         };
 
-        // Adaptive DFlash2 verify width (4..=7): tracks recent accepted length so high-acceptance
-        // code/math uses the full 7-draft block while lower-acceptance prose avoids wasted MoE reads.
+        // Adaptive DFlash2 verify width (2..=7) + low-acceptance stop-loss:
+        // - High acceptance (code/math): runs full DFlash2 (up to 7 drafts/step).
+        // - Moderate low acceptance (`< 1.35` after 6 steps): falls back to MTP (`d=1`) in Hybrid.
+        // - Very low acceptance (`< 1.05`, e.g. high-entropy prose): exponential backoff to fast
+        //   1-token trunk decode so throughput never degrades meaningfully below baseline.
         let max_df_k = self.dflash2.as_ref().map_or(7, |df| df.cfg.block_size.saturating_sub(1).max(1));
-        let mut df_ema_acc: f32 = max_df_k as f32 * 0.65;
+        let mut df_ema_acc: f32 = max_df_k as f32 * 0.60;
+        let mut df_steps: usize = 0;
+        let mut df_paused_steps: usize = 0;
+        let mut df_pause_plain: bool = false;
+        let mut df_backoff: usize = 24;
 
         let flush_pending_mtp = |s: &mut Session,
                                  ptoks: &mut Vec<u32>,
@@ -700,21 +703,31 @@ impl Engine {
         loop {
             st.decode_steps += 1;
             let p = s.cache.pos;
+            let df_active = use_dflash && df_paused_steps == 0;
+            let allow_mtp_step = use_mtp && !(use_dflash && df_paused_steps > 0 && df_pause_plain);
+            if df_paused_steps > 0 {
+                df_paused_steps -= 1;
+                if df_paused_steps == 0 {
+                    df_steps = 0;
+                    df_pause_plain = false;
+                    df_ema_acc = max_df_k as f32 * 0.50;
+                }
+            }
 
             // 1. Check SamLookup first (< 5 µs on CPU). When DFlash2 is active, only let SAM
             //    override DFlash2 on strong >=6-token suffix matches with >=6 draft tokens.
-            let sam_hit = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, use_dflash));
+            let sam_hit = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, df_active));
 
             // Draft source: 0 = SAM, 1 = DFlash2, 2 = MTP
             let (drafts, draft_src) = if let Some(d) = sam_hit {
                 (d, 0u8)
-            } else if use_dflash {
+            } else if df_active {
                 let df = self.dflash2.as_ref().unwrap();
                 let dc = s.dflash.as_ref().unwrap();
-                let target_k = ((df_ema_acc + 2.2).ceil() as usize).clamp(4.min(max_df_k), max_df_k);
+                let target_k = ((df_ema_acc + 1.8).ceil() as usize).clamp(2.min(max_df_k), max_df_k);
                 let d_vec = df.draft_block(dc, m, x, target_k)?;
                 (d_vec, 1u8)
-            } else if use_mtp {
+            } else if allow_mtp_step {
                 let mut d_vec = Vec::with_capacity(k_mtp);
                 let (mut td, mut h, start_i) = if let Some((d0, h0)) = prefetched.take() {
                     debug_assert!(pending_mtp_toks.is_empty());
@@ -722,7 +735,7 @@ impl Engine {
                     d_vec.push(d0);
                     (d0, h0, 1)
                 } else {
-                    // Flush any deferred SAM-burst tokens + `x` in ONE batched MTP pass!
+                    // Flush any deferred SAM/DFlash2 tokens + `x` in ONE batched MTP pass!
                     let (lg, h_mtp) = flush_pending_mtp(
                         s,
                         &mut pending_mtp_toks,
@@ -750,10 +763,20 @@ impl Engine {
                 }
                 (d_vec, 2u8)
             } else {
-                // Sam-only mode and SAM missed: run a fast 1-token trunk step (zero draft overhead).
-                let (out, _) = m.forward(&mut s.cache, &[x], Logits::Last, false)?;
+                // Fast 1-token trunk step (Sam-only miss OR pure-DFlash2 low-acceptance stop-loss).
+                let old_h = s.last_h.clone().unwrap();
+                let (out, _) = m.forward_full(&mut s.cache, &[x], None, dflash_cap, Logits::Last, false)?;
                 let l = out.logits.unwrap();
                 s.last_h = Some(out.h);
+                if use_dflash {
+                    if let (Some(df), Some(dc), Some(aux)) = (&self.dflash2, s.dflash.as_mut(), out.aux.as_ref()) {
+                        df.append_context(dc, aux, p)?;
+                    }
+                }
+                if use_mtp && s.mtp.is_some() {
+                    pending_mtp_toks.push(x);
+                    pending_mtp_h.push(old_h);
+                }
                 let next = if pure_greedy {
                     let tok_gpu = ops::indexing::argmax_axis(&l, -1, false)?;
                     self.eval_session(s, &[&tok_gpu])?;
@@ -763,6 +786,10 @@ impl Engine {
                     sampler.sample(&logits_row(&l, 0)?, seen)
                 };
                 if !emit(next, st, seen) {
+                    if use_mtp && s.mtp.is_some() {
+                        let _ = flush_pending_mtp(s, &mut pending_mtp_toks, &mut pending_mtp_h, None, Logits::None)?;
+                        self.eval_session(s, &[])?;
+                    }
                     return Ok(());
                 }
                 if let Some(sm) = sam.as_mut() {
@@ -841,7 +868,22 @@ impl Engine {
                 }
                 1 => {
                     st.dflash_accepted += n_acc;
-                    df_ema_acc = 0.75 * df_ema_acc + 0.25 * (n_acc as f32);
+                    df_steps += 1;
+                    df_ema_acc = 0.72 * df_ema_acc + 0.28 * (n_acc as f32);
+                    if df_steps >= 6 {
+                        if df_ema_acc < 1.05 {
+                            // Very low acceptance (high-entropy prose): exponential backoff to fast 1-token decode
+                            df_paused_steps = df_backoff;
+                            df_pause_plain = true;
+                            df_backoff = (df_backoff * 2).min(96);
+                        } else if use_mtp && df_ema_acc < 1.35 {
+                            // Moderate low acceptance in Hybrid: switch to SAM + MTP for 24 steps
+                            df_paused_steps = 24;
+                            df_pause_plain = false;
+                        } else if df_ema_acc >= 2.0 {
+                            df_backoff = 24;
+                        }
+                    }
                     sam_cooldown = sam_cooldown.saturating_sub(1);
                 }
                 _ => {
@@ -909,14 +951,12 @@ impl Engine {
                 return Ok(());
             }
 
-            // 4. Peek whether the next step will hit SAM:
-            //    - When DFlash2 is active: skip the extra GPU sync barrier completely! `rollback` +
-            //      `append_context` stay lazy and fuse into the next step's `draft_block` submission!
-            //    - If SAM will hit (or MTP is disabled): skip `mtp_forward` completely this step!
-            //    - Otherwise (MTP will run next): fuse catchup + next step's 1st draft into ONE call!
-            let next_is_sam = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, use_dflash)).is_some();
-            if use_dflash {
-                // Keep lazy graph fused into next step's draft_block (or SAM verify)!
+            // 4. Peek whether the next step will hit DFlash2, SAM, plain stop-loss, or MTP:
+            let next_df_active = use_dflash && df_paused_steps == 0;
+            let next_plain = use_dflash && df_paused_steps > 0 && df_pause_plain;
+            let next_is_sam = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, next_df_active)).is_some();
+            if next_df_active || next_plain {
+                // Keep lazy graph fused into next step!
             } else if use_mtp && !next_is_sam {
                 let h_for_next = s.last_h.clone().unwrap();
                 let (lg, h_mtp) = flush_pending_mtp(
