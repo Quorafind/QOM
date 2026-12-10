@@ -24,9 +24,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::{CacheTier, Engine, Flow, GenParams, GenStats, Session, SpecMode};
+use crate::grammar::JsonGrammar;
 use crate::kv_store::{self, FlashKvStore};
+use crate::model::cache::KvQuant;
 use crate::sampler::SamplingParams;
-use crate::tokenizer::{Effort, Message, StreamDecoder, ToolCall, ToolDef, parse_tool_call_body};
+use crate::tokenizer::{Effort, Message, StreamDecoder, ToolCall, ToolChoice, ToolDef, parse_tool_calls_body};
+use crate::vision::{EncodedImage, VisionEncoder, decode_base64_image};
 
 pub const MODEL_ID: &str = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
 
@@ -66,6 +69,7 @@ pub struct Telemetry {
     pub model_name: String,
     pub model_dir: String,
     pub has_ngram: bool,
+    pub has_vision: bool,
     pub model_gb: f64,
     pub wired_gb: f64,
     pub host: String,
@@ -75,6 +79,9 @@ pub struct Telemetry {
     pub sam_draft: usize,
     pub cache_slots: usize,
     pub active_cache_slots: usize,
+    pub kv_quant: KvQuant,
+    pub max_ctx: usize,
+    pub hot_ram_kv_bytes: usize,
     pub ssd_cache_gb: usize,
     pub ssd_entries: usize,
     pub ssd_used_bytes: u64,
@@ -107,6 +114,7 @@ impl Default for Telemetry {
             model_name: String::new(),
             model_dir: String::new(),
             has_ngram: false,
+            has_vision: false,
             model_gb: 0.0,
             wired_gb: 0.0,
             host: "127.0.0.1".into(),
@@ -116,6 +124,9 @@ impl Default for Telemetry {
             sam_draft: 8,
             cache_slots: 3,
             active_cache_slots: 0,
+            kv_quant: KvQuant::Q8,
+            max_ctx: 32768,
+            hot_ram_kv_bytes: 0,
             ssd_cache_gb: 4,
             ssd_entries: 0,
             ssd_used_bytes: 0,
@@ -191,6 +202,10 @@ struct Job {
     thinking: bool,
     /// parse `<tool_call>...</tool_call>` tokens into `Piece::ToolCall`
     parse_tools: bool,
+    /// true when `tool_choice` forced `<tool_call>\n` directly in the assistant prompt
+    starts_in_tool: bool,
+    /// pre-seeded prefix inside `<tool_call>` (e.g. `"<function=get_weather>\n"`)
+    initial_tool_prefix: String,
     tx: mpsc::UnboundedSender<Piece>,
 }
 
@@ -228,7 +243,12 @@ impl RunningServer {
             sampling.temperature = 0.7;
             sampling.top_p = 0.8;
         }
-        let params = GenParams { max_tokens: max_tokens.unwrap_or(self.max_tokens), sampling };
+        let params = GenParams {
+            max_tokens: max_tokens.unwrap_or(self.max_tokens),
+            sampling,
+            json_grammar: None,
+            images: Vec::new(),
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         self.jobs
             .send(Job {
@@ -237,6 +257,8 @@ impl RunningServer {
                 params,
                 thinking: effort != Effort::Off,
                 parse_tools: false,
+                starts_in_tool: false,
+                initial_tool_prefix: String::new(),
                 tx,
             })
             .map_err(|_| anyhow::anyhow!("engine stopped"))?;
@@ -265,6 +287,7 @@ impl Drop for RunningServer {
 struct AppState {
     jobs: std_mpsc::Sender<Job>,
     tok: Arc<crate::tokenizer::Tok>,
+    vision: Option<Arc<VisionEncoder>>,
     model_id: String,
     defaults: SamplingParams,
     default_effort: Effort,
@@ -349,44 +372,173 @@ fn parse_openai_tools(raw: Option<&[Value]>) -> Vec<ToolDef> {
         .collect()
 }
 
-fn parse_openai_messages(raw: &[Value]) -> Vec<Message> {
-    raw.iter()
-        .map(|m| {
-            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user").to_string();
-            let content = content_text(m.get("content").unwrap_or(&Value::Null));
-            let reasoning_content = m
-                .get("reasoning_content")
-                .or_else(|| m.get("reasoning"))
-                .map(content_text)
-                .filter(|s| !s.is_empty());
-            let tool_call_id = m.get("tool_call_id").and_then(|s| s.as_str()).map(str::to_string);
-            let tool_calls = m
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|tc| {
-                            let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_0").to_string();
-                            let f = tc.get("function")?;
-                            let name = f.get("name").and_then(|x| x.as_str())?.to_string();
-                            let arguments = match f.get("arguments") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                                None => "{}".into(),
-                            };
-                            Some(ToolCall { id, name, arguments })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Message { role, content, reasoning_content, tool_calls, tool_call_id }
-        })
-        .collect()
+fn extract_images_from_content(v: &Value) -> Vec<Vec<u8>> {
+    let mut imgs = Vec::new();
+    let Some(parts) = v.as_array() else { return imgs };
+    for p in parts {
+        let Some(o) = p.as_object() else { continue };
+        let ptype = o.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match ptype {
+            // OpenAI Chat: {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}
+            // OpenAI Responses: {"type":"input_image","image_url":"data:image/png;base64,..."}
+            "image_url" | "input_image" => {
+                let url = o
+                    .get("image_url")
+                    .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())));
+                if let Some(u) = url {
+                    if let Some(bytes) = decode_base64_image(u) {
+                        imgs.push(bytes);
+                    }
+                }
+            }
+            // Anthropic Messages: {"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}
+            "image" => {
+                if let Some(src) = o.get("source").and_then(|s| s.as_object()) {
+                    if src.get("type").and_then(|t| t.as_str()) == Some("base64") {
+                        if let Some(data) = src.get("data").and_then(|d| d.as_str()) {
+                            if let Some(bytes) = decode_base64_image(data) {
+                                imgs.push(bytes);
+                            }
+                        }
+                    }
+                } else if let Some(u) = o.get("image_url").and_then(|u| u.as_str()) {
+                    if let Some(bytes) = decode_base64_image(u) {
+                        imgs.push(bytes);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    imgs
+}
+
+async fn encode_message_images(
+    vision: Option<Arc<VisionEncoder>>,
+    mut msgs: Vec<Message>,
+    raw_per_msg: Vec<Vec<Vec<u8>>>,
+) -> std::result::Result<(Vec<Message>, Vec<EncodedImage>), String> {
+    let total_imgs: usize = raw_per_msg.iter().map(|v| v.len()).sum();
+    if total_imgs == 0 {
+        return Ok((msgs, Vec::new()));
+    }
+    let Some(enc) = vision else {
+        return Err(
+            "CPU vision encoder (mmproj) is not loaded; place mmproj-Qwen4-35B-A3B-BF16.gguf in the model folder"
+                .into(),
+        );
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut encoded = Vec::with_capacity(total_imgs);
+        for (m, raw_list) in msgs.iter_mut().zip(raw_per_msg.into_iter()) {
+            for raw in raw_list {
+                let im = enc.encode_image_bytes(&raw).map_err(|e| format!("vision encode failed: {e:#}"))?;
+                m.image_tokens.push(im.n_tokens);
+                encoded.push(im);
+            }
+        }
+        Ok((msgs, encoded))
+    })
+    .await
+    .map_err(|e| format!("vision worker join error: {e}"))?
+}
+
+fn parse_openai_messages(raw: &[Value]) -> (Vec<Message>, Vec<Vec<Vec<u8>>>) {
+    let mut msgs = Vec::with_capacity(raw.len());
+    let mut imgs = Vec::with_capacity(raw.len());
+    for m in raw {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user").to_string();
+        let raw_content = m.get("content").unwrap_or(&Value::Null);
+        let content = content_text(raw_content);
+        let msg_imgs = extract_images_from_content(raw_content);
+        let reasoning_content = m
+            .get("reasoning_content")
+            .or_else(|| m.get("reasoning"))
+            .map(content_text)
+            .filter(|s| !s.is_empty());
+        let tool_call_id = m.get("tool_call_id").and_then(|s| s.as_str()).map(str::to_string);
+        let tool_calls = m
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|tc| {
+                        let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_0").to_string();
+                        let f = tc.get("function")?;
+                        let name = f.get("name").and_then(|x| x.as_str())?.to_string();
+                        let arguments = match f.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".into(),
+                        };
+                        Some(ToolCall { id, name, arguments })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        msgs.push(Message { role, content, reasoning_content, tool_calls, tool_call_id, image_tokens: Vec::new() });
+        imgs.push(msg_imgs);
+    }
+    (msgs, imgs)
 }
 
 // =============================================================================================
 // 1. OpenAI Chat Completions & Completions (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
 // =============================================================================================
+
+fn parse_openai_tool_choice(v: Option<&Value>) -> ToolChoice {
+    match v {
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            _ => ToolChoice::Auto,
+        },
+        Some(Value::Object(o)) => {
+            if let Some(name) = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| o.get("name"))
+                .and_then(|n| n.as_str())
+            {
+                ToolChoice::Specific(name.to_string())
+            } else {
+                ToolChoice::Auto
+            }
+        }
+        _ => ToolChoice::Auto,
+    }
+}
+
+fn parse_anthropic_tool_choice(v: Option<&Value>) -> ToolChoice {
+    let Some(Value::Object(o)) = v else { return ToolChoice::Auto };
+    match o.get("type").and_then(|t| t.as_str()) {
+        Some("none") => ToolChoice::None,
+        Some("any") => ToolChoice::Required,
+        Some("tool") => o
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| ToolChoice::Specific(n.to_string()))
+            .unwrap_or(ToolChoice::Required),
+        _ => ToolChoice::Auto,
+    }
+}
+
+fn parse_json_format(fmt: Option<&Value>) -> (bool, Option<String>) {
+    let Some(Value::Object(o)) = fmt else { return (false, None) };
+    match o.get("type").and_then(|t| t.as_str()) {
+        Some("json_object") => (true, Some(String::new())),
+        Some("json_schema") => {
+            let schema = o
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| o.get("schema"))
+                .and_then(|s| serde_json::to_string_pretty(s).ok())
+                .unwrap_or_default();
+            (true, Some(schema))
+        }
+        _ => (false, None),
+    }
+}
 
 #[derive(Deserialize)]
 struct ChatRequest {
@@ -396,6 +548,10 @@ struct ChatRequest {
     prompt: Option<String>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
     #[serde(default)]
     stream: bool,
     max_tokens: Option<usize>,
@@ -420,22 +576,33 @@ async fn openai_chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -
         _ => st.default_effort,
     };
     let tools = parse_openai_tools(req.tools.as_deref());
-    let parse_tools = !tools.is_empty();
-    let (prompt, thinking) = if let Some(p) = &req.prompt {
+    let tool_choice = parse_openai_tool_choice(req.tool_choice.as_ref());
+    let parse_tools = !tools.is_empty() && tool_choice != ToolChoice::None;
+    let (want_json, json_hint) = parse_json_format(req.response_format.as_ref());
+
+    let (prompt, thinking, starts_in_tool, initial_tool_prefix, images) = if let Some(p) = &req.prompt {
         match st.tok.encode_text(p) {
-            Ok(ids) => (ids, false),
+            Ok(ids) => (ids, false, false, String::new(), Vec::new()),
             Err(e) => return openai_err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     } else {
-        let msgs = parse_openai_messages(&req.messages);
-        if msgs.is_empty() {
+        let (raw_msgs, raw_imgs) = parse_openai_messages(&req.messages);
+        if raw_msgs.is_empty() {
             return openai_err(StatusCode::BAD_REQUEST, "messages is empty");
         }
-        match st.tok.encode_chat_with_tools(&msgs, effort, &tools) {
-            Ok(ids) => (ids, effort != Effort::Off),
+        let (msgs, encoded_imgs) = match encode_message_images(st.vision.clone(), raw_msgs, raw_imgs).await {
+            Ok(v) => v,
+            Err(e) => return openai_err(StatusCode::BAD_REQUEST, e),
+        };
+        match st
+            .tok
+            .encode_chat_full(&msgs, effort, &tools, &tool_choice, json_hint.as_deref())
+        {
+            Ok(bp) => (bp.ids, effort != Effort::Off, bp.starts_in_tool, bp.initial_tool_prefix, encoded_imgs),
             Err(e) => return openai_err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
+    let json_grammar = (want_json && !starts_in_tool).then(|| JsonGrammar::new(true, thinking));
     let d = &st.defaults;
     let params = GenParams {
         max_tokens: req.max_completion_tokens.or(req.max_tokens).unwrap_or(st.max_tokens),
@@ -447,11 +614,26 @@ async fn openai_chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -
             presence_penalty: req.presence_penalty.unwrap_or(d.presence_penalty),
             seed: req.seed.or(d.seed),
         },
+        json_grammar,
+        images,
     };
     let is_completion = req.prompt.is_some();
     let endpoint = if is_completion { "POST /v1/completions" } else { "POST /v1/chat/completions" }.to_string();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    if st.jobs.send(Job { endpoint, prompt, params, thinking, parse_tools, tx }).is_err() {
+    if st
+        .jobs
+        .send(Job {
+            endpoint,
+            prompt,
+            params,
+            thinking,
+            parse_tools,
+            starts_in_tool,
+            initial_tool_prefix,
+            tx,
+        })
+        .is_err()
+    {
         return openai_err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let id = format!("chatcmpl-{}", rand_hex());
@@ -471,7 +653,14 @@ async fn openai_chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -
             Piece::Content(s) => content.push_str(&s),
             Piece::ToolCall(tc) => tool_calls.push(tc),
             Piece::Done(s) => stats = s,
-            Piece::Error(e) => return openai_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Piece::Error(e) => {
+                let code = if e.starts_with("context_length_exceeded") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return openai_err(code, e);
+            }
         }
     }
     let usage = json!({
@@ -622,6 +811,8 @@ struct AnthropicRequest {
     stream: bool,
     #[serde(default)]
     thinking: Option<AnthropicThinking>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
 }
 
 fn parse_anthropic_tools(raw: Option<&[Value]>) -> Vec<ToolDef> {
@@ -637,24 +828,30 @@ fn parse_anthropic_tools(raw: Option<&[Value]>) -> Vec<ToolDef> {
         .collect()
 }
 
-fn parse_anthropic_messages(system: Option<&Value>, raw: &[Value]) -> Vec<Message> {
+fn parse_anthropic_messages(system: Option<&Value>, raw: &[Value]) -> (Vec<Message>, Vec<Vec<Vec<u8>>>) {
     let mut out = Vec::new();
+    let mut imgs = Vec::new();
     if let Some(sys) = system {
         let t = content_text(sys);
         if !t.is_empty() {
             out.push(Message::new("system", t));
+            imgs.push(Vec::new());
         }
     }
     for m in raw {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
         let content = m.get("content").unwrap_or(&Value::Null);
         match content {
-            Value::String(s) => out.push(Message::new(role, s.clone())),
+            Value::String(s) => {
+                out.push(Message::new(role, s.clone()));
+                imgs.push(Vec::new());
+            }
             Value::Array(blocks) => {
                 let mut text_parts = Vec::new();
                 let mut think_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 let mut tool_results = Vec::new();
+                let msg_imgs = extract_images_from_content(content);
                 for b in blocks {
                     let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     match btype {
@@ -690,10 +887,13 @@ fn parse_anthropic_messages(system: Option<&Value>, raw: &[Value]) -> Vec<Messag
                             reasoning_content: None,
                             tool_calls: Vec::new(),
                             tool_call_id: tid,
+                            image_tokens: Vec::new(),
                         });
+                        imgs.push(Vec::new());
                     }
-                    if !text_parts.is_empty() {
+                    if !text_parts.is_empty() || !msg_imgs.is_empty() {
                         out.push(Message::new("user", text_parts.join("\n")));
+                        imgs.push(msg_imgs);
                     }
                 } else {
                     out.push(Message {
@@ -702,13 +902,15 @@ fn parse_anthropic_messages(system: Option<&Value>, raw: &[Value]) -> Vec<Messag
                         reasoning_content: if think_parts.is_empty() { None } else { Some(think_parts.join("\n")) },
                         tool_calls,
                         tool_call_id: None,
+                        image_tokens: Vec::new(),
                     });
+                    imgs.push(msg_imgs);
                 }
             }
             _ => {}
         }
     }
-    out
+    (out, imgs)
 }
 
 fn anthropic_effort(thinking: Option<&AnthropicThinking>, default: Effort) -> Effort {
@@ -736,7 +938,7 @@ fn anthropic_stop_reason(finish: &str, has_tools: bool) -> &'static str {
 async fn anthropic_count_tokens(State(st): State<AppState>, Json(req): Json<AnthropicRequest>) -> Response {
     let effort = anthropic_effort(req.thinking.as_ref(), st.default_effort);
     let tools = parse_anthropic_tools(req.tools.as_deref());
-    let msgs = parse_anthropic_messages(req.system.as_ref(), &req.messages);
+    let (msgs, _) = parse_anthropic_messages(req.system.as_ref(), &req.messages);
     match st.tok.encode_chat_with_tools(&msgs, effort, &tools) {
         Ok(ids) => Json(json!({ "input_tokens": ids.len() })).into_response(),
         Err(e) => anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
@@ -746,16 +948,21 @@ async fn anthropic_count_tokens(State(st): State<AppState>, Json(req): Json<Anth
 async fn anthropic_messages(State(st): State<AppState>, Json(req): Json<AnthropicRequest>) -> Response {
     let effort = anthropic_effort(req.thinking.as_ref(), st.default_effort);
     let tools = parse_anthropic_tools(req.tools.as_deref());
-    let parse_tools = !tools.is_empty();
-    let msgs = parse_anthropic_messages(req.system.as_ref(), &req.messages);
-    if msgs.is_empty() {
+    let tool_choice = parse_anthropic_tool_choice(req.tool_choice.as_ref());
+    let parse_tools = !tools.is_empty() && tool_choice != ToolChoice::None;
+    let (raw_msgs, raw_imgs) = parse_anthropic_messages(req.system.as_ref(), &req.messages);
+    if raw_msgs.is_empty() {
         return anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", "messages is empty");
     }
-    let prompt = match st.tok.encode_chat_with_tools(&msgs, effort, &tools) {
-        Ok(ids) => ids,
+    let (msgs, images) = match encode_message_images(st.vision.clone(), raw_msgs, raw_imgs).await {
+        Ok(v) => v,
+        Err(e) => return anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    let bp = match st.tok.encode_chat_full(&msgs, effort, &tools, &tool_choice, None) {
+        Ok(bp) => bp,
         Err(e) => return anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
-    let input_tokens_est = prompt.len();
+    let input_tokens_est = bp.ids.len();
     let d = &st.defaults;
     let params = GenParams {
         max_tokens: req.max_tokens.unwrap_or(st.max_tokens),
@@ -767,16 +974,20 @@ async fn anthropic_messages(State(st): State<AppState>, Json(req): Json<Anthropi
             presence_penalty: d.presence_penalty,
             seed: d.seed,
         },
+        json_grammar: None,
+        images,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     if st
         .jobs
         .send(Job {
             endpoint: "POST /v1/messages".into(),
-            prompt,
+            prompt: bp.ids,
             params,
             thinking: effort != Effort::Off,
             parse_tools,
+            starts_in_tool: bp.starts_in_tool,
+            initial_tool_prefix: bp.initial_tool_prefix,
             tx,
         })
         .is_err()
@@ -800,7 +1011,14 @@ async fn anthropic_messages(State(st): State<AppState>, Json(req): Json<Anthropi
             Piece::Content(s) => content.push_str(&s),
             Piece::ToolCall(tc) => tool_calls.push(tc),
             Piece::Done(s) => stats = s,
-            Piece::Error(e) => return anthropic_err(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+            Piece::Error(e) => {
+                let (code, kind) = if e.starts_with("context_length_exceeded") {
+                    (StatusCode::BAD_REQUEST, "invalid_request_error")
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "api_error")
+                };
+                return anthropic_err(code, kind, e);
+            }
         }
     }
     let mut blocks: Vec<Value> = Vec::new();
@@ -1004,6 +1222,10 @@ struct ResponsesRequest {
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    text: Option<Value>,
+    #[serde(default)]
     reasoning: Option<ResponsesReasoning>,
     max_output_tokens: Option<usize>,
     temperature: Option<f32>,
@@ -1018,23 +1240,29 @@ fn parse_responses_input(
     instructions: Option<&str>,
     input: &Value,
     prev_history: Option<Vec<Message>>,
-) -> Vec<Message> {
+) -> (Vec<Message>, Vec<Vec<Vec<u8>>>) {
     let mut out = prev_history.unwrap_or_default();
+    let mut imgs: Vec<Vec<Vec<u8>>> = vec![Vec::new(); out.len()];
     if let Some(inst) = instructions {
         if !inst.is_empty() {
             if out.first().is_some_and(|m| m.role == "system") {
                 out[0].content = inst.to_string();
             } else {
                 out.insert(0, Message::new("system", inst));
+                imgs.insert(0, Vec::new());
             }
         }
     }
     match input {
-        Value::String(s) => out.push(Message::new("user", s.clone())),
+        Value::String(s) => {
+            out.push(Message::new("user", s.clone()));
+            imgs.push(Vec::new());
+        }
         Value::Array(items) => {
             for item in items {
                 if let Some(s) = item.as_str() {
                     out.push(Message::new("user", s));
+                    imgs.push(Vec::new());
                     continue;
                 }
                 let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("message");
@@ -1061,7 +1289,9 @@ fn parse_responses_input(
                                 reasoning_content: None,
                                 tool_calls: vec![ToolCall { id, name, arguments }],
                                 tool_call_id: None,
+                                image_tokens: Vec::new(),
                             });
+                            imgs.push(Vec::new());
                         }
                     }
                     "function_call_output" => {
@@ -1073,7 +1303,9 @@ fn parse_responses_input(
                             reasoning_content: None,
                             tool_calls: Vec::new(),
                             tool_call_id: tid,
+                            image_tokens: Vec::new(),
                         });
+                        imgs.push(Vec::new());
                     }
                     "reasoning" => {
                         let summary = item
@@ -1088,15 +1320,18 @@ fn parse_responses_input(
                     }
                     _ => {
                         let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                        let txt = content_text(item.get("content").unwrap_or(&Value::Null));
+                        let raw_content = item.get("content").unwrap_or(&Value::Null);
+                        let txt = content_text(raw_content);
+                        let msg_imgs = extract_images_from_content(raw_content);
                         out.push(Message::new(role, txt));
+                        imgs.push(msg_imgs);
                     }
                 }
             }
         }
         _ => {}
     }
-    out
+    (out, imgs)
 }
 
 fn build_response_object(
@@ -1170,15 +1405,26 @@ async fn openai_responses(State(st): State<AppState>, Json(req): Json<ResponsesR
         .as_deref()
         .and_then(|id| st.responses_store.lock().unwrap().get(id).cloned());
     let tools = parse_openai_tools(req.tools.as_deref());
-    let parse_tools = !tools.is_empty();
-    let msgs = parse_responses_input(req.instructions.as_deref(), &req.input, prev);
-    if msgs.is_empty() {
+    let tool_choice = parse_openai_tool_choice(req.tool_choice.as_ref());
+    let parse_tools = !tools.is_empty() && tool_choice != ToolChoice::None;
+    let (want_json, json_hint) = parse_json_format(req.text.as_ref().and_then(|t| t.get("format")));
+    let (raw_msgs, raw_imgs) = parse_responses_input(req.instructions.as_deref(), &req.input, prev);
+    if raw_msgs.is_empty() {
         return openai_err(StatusCode::BAD_REQUEST, "input is empty");
     }
-    let prompt = match st.tok.encode_chat_with_tools(&msgs, effort, &tools) {
-        Ok(ids) => ids,
+    let (msgs, images) = match encode_message_images(st.vision.clone(), raw_msgs, raw_imgs).await {
+        Ok(v) => v,
+        Err(e) => return openai_err(StatusCode::BAD_REQUEST, e),
+    };
+    let bp = match st
+        .tok
+        .encode_chat_full(&msgs, effort, &tools, &tool_choice, json_hint.as_deref())
+    {
+        Ok(bp) => bp,
         Err(e) => return openai_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    let thinking = effort != Effort::Off;
+    let json_grammar = (want_json && !bp.starts_in_tool).then(|| JsonGrammar::new(true, thinking));
     let d = &st.defaults;
     let params = GenParams {
         max_tokens: req.max_output_tokens.unwrap_or(st.max_tokens),
@@ -1190,16 +1436,20 @@ async fn openai_responses(State(st): State<AppState>, Json(req): Json<ResponsesR
             presence_penalty: d.presence_penalty,
             seed: d.seed,
         },
+        json_grammar,
+        images,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     if st
         .jobs
         .send(Job {
             endpoint: "POST /v1/responses".into(),
-            prompt,
+            prompt: bp.ids,
             params,
-            thinking: effort != Effort::Off,
+            thinking,
             parse_tools,
+            starts_in_tool: bp.starts_in_tool,
+            initial_tool_prefix: bp.initial_tool_prefix,
             tx,
         })
         .is_err()
@@ -1224,7 +1474,14 @@ async fn openai_responses(State(st): State<AppState>, Json(req): Json<ResponsesR
             Piece::Content(s) => content.push_str(&s),
             Piece::ToolCall(tc) => tool_calls.push(tc),
             Piece::Done(s) => stats = s,
-            Piece::Error(e) => return openai_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Piece::Error(e) => {
+                let code = if e.starts_with("context_length_exceeded") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return openai_err(code, e);
+            }
         }
     }
     save_response_history(&st.responses_store, &resp_id, msgs, &reasoning, &content, &tool_calls);
@@ -1246,6 +1503,7 @@ fn save_response_history(
         reasoning_content: if reasoning.trim().is_empty() { None } else { Some(reasoning.trim().to_string()) },
         tool_calls: tool_calls.to_vec(),
         tool_call_id: None,
+        image_tokens: Vec::new(),
     });
     let mut g = store.lock().unwrap();
     if g.len() > 64 {
@@ -1463,6 +1721,7 @@ async fn root_info(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "name": "qwen4-mlx",
         "model": st.model_id,
+        "vision_cpu": st.vision.is_some(),
         "endpoints": {
             "openai_chat": "/v1/chat/completions",
             "openai_completions": "/v1/completions",
@@ -1493,18 +1752,67 @@ struct PrefixSlot {
 struct PrefixPool {
     slots: Vec<PrefixSlot>,
     max_slots: usize,
+    ram_kv_budget_bytes: usize,
     tick: u64,
     kv_store: FlashKvStore,
     model_sig: u64,
 }
 
+/// Auto-sizes the Hot RAM KV cache watermark based on physical unified memory so 32 GB Macs never OOM
+/// under long multi-agent contexts (while 64 GB+ Macs keep larger multi-slot KV resident).
+fn default_ram_kv_budget_bytes() -> usize {
+    let mem_bytes = crate::mx::max_working_set().unwrap_or(24 * 1024 * 1024 * 1024);
+    if mem_bytes >= 48 * 1024 * 1024 * 1024 {
+        4 * 1024 * 1024 * 1024 // 4 GB Hot RAM KV on 64 GB+ Macs
+    } else if mem_bytes >= 28 * 1024 * 1024 * 1024 {
+        2 * 1024 * 1024 * 1024 // 2 GB Hot RAM KV on 36-48 GB Macs
+    } else {
+        1536 * 1024 * 1024 // 1.5 GB Hot RAM KV on 24-32 GB Macs (leaves ample wired headroom)
+    }
+}
+
 impl PrefixPool {
     fn new(max_slots: usize, kv_store: FlashKvStore, model_sig: u64) -> Self {
-        Self { slots: Vec::new(), max_slots: max_slots.max(1), tick: 0, kv_store, model_sig }
+        Self {
+            slots: Vec::new(),
+            max_slots: max_slots.max(1),
+            ram_kv_budget_bytes: default_ram_kv_budget_bytes(),
+            tick: 0,
+            kv_store,
+            model_sig,
+        }
     }
 
     fn active_slots(&self) -> usize {
         self.slots.iter().filter(|s| !s.session.cache.tokens.is_empty()).count()
+    }
+
+    fn total_ram_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.session.cache.allocated_bytes()).sum()
+    }
+
+    /// High-availability memory watermark guard: if Hot RAM KV across slots exceeds the budget,
+    /// asynchronously offload and drop the oldest inactive slot(s) and purge Metal buffer cache!
+    fn enforce_ram_watermark(&mut self, keep_idx: usize) {
+        let mut freed = false;
+        while self.slots.len() > 1 && self.total_ram_bytes() > self.ram_kv_budget_bytes {
+            let victim = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != keep_idx)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i);
+            let Some(v) = victim else { break };
+            self.offload_slot(&self.slots[v].session);
+            self.slots.remove(v);
+            freed = true;
+            // Adjust keep_idx only locally if needed (we re-check by last_used below)
+            break;
+        }
+        if freed {
+            let _ = mlx_rs::memory::clear_cache();
+        }
     }
 
     fn offload_slot(&self, s: &Session) {
@@ -1554,7 +1862,7 @@ impl PrefixPool {
                 let t0 = std::time::Instant::now();
                 let want_mtp = engine.opts.spec_mode.uses_mtp() && engine.opts.draft > 0;
                 if let Ok((cache, last_h, mtp)) =
-                    kv_store::restore_state_from_file(&path, &engine.model.cfg, want_mtp)
+                    kv_store::restore_state_from_file(&path, &engine.model.cfg, want_mtp, engine.opts.kv_quant)
                 {
                     let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let restored = Session::from_restored(cache, last_h, mtp);
@@ -1600,6 +1908,11 @@ impl PrefixPool {
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.offload_slot(&self.slots[lru].session);
+        // If the evicted slot grew huge (> 16K capacity), replace it with a clean 2K-cap session to reclaim RAM.
+        if self.slots[lru].session.cache.max_attn_cap() > 16384 {
+            self.slots[lru].session = engine.new_session()?;
+            let _ = mlx_rs::memory::clear_cache();
+        }
         self.slots[lru].last_used = self.tick;
         Ok((lru, None))
     }
@@ -1641,19 +1954,31 @@ fn engine_loop(
             let ep = job.endpoint.clone();
             t.update(|s| s.active_endpoint = Some(ep));
         }
-        let (slot_idx, ssd_restore_ms) = match pool.acquire(&engine, &job.prompt) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = job.tx.send(Piece::Error(format!("{e:#}")));
-                continue;
+        let has_images = !job.params.images.is_empty();
+        let (slot_idx, ssd_restore_ms) = if has_images {
+            // For multimodal turns, acquire a clean slot (or reuse only non-image system prefix inside generate_with_kv)
+            match pool.acquire(&engine, &[]) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = job.tx.send(Piece::Error(format!("{e:#}")));
+                    continue;
+                }
+            }
+        } else {
+            match pool.acquire(&engine, &job.prompt) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = job.tx.send(Piece::Error(format!("{e:#}")));
+                    continue;
+                }
             }
         };
         let session = &mut pool.slots[slot_idx].session;
         let tok = &engine.tok;
         let mut dec = StreamDecoder::new();
         let mut in_think = job.thinking;
-        let mut in_tool = false;
-        let mut tool_buf = String::new();
+        let mut in_tool = job.starts_in_tool;
+        let mut tool_buf = job.initial_tool_prefix.clone();
         let mut pending = String::new();
         let tx = job.tx.clone();
         let parse_tools = job.parse_tools;
@@ -1661,9 +1986,9 @@ fn engine_loop(
         let tc_close = tok.tool_call_close;
 
         let emit_tool_buf = |buf: &mut String, tx: &mpsc::UnboundedSender<Piece>| -> bool {
-            let call_id = format!("call_{}", &rand_hex()[..12]);
-            let ok = if let Some(tc) = parse_tool_call_body(buf, call_id) {
-                tx.send(Piece::ToolCall(tc)).is_ok()
+            let calls = parse_tool_calls_body(buf, || format!("call_{}", &rand_hex()[..12]));
+            let ok = if !calls.is_empty() {
+                calls.into_iter().all(|tc| tx.send(Piece::ToolCall(tc)).is_ok())
             } else if !buf.is_empty() {
                 tx.send(Piece::Content(buf.clone())).is_ok()
             } else {
@@ -1765,10 +2090,14 @@ fn engine_loop(
                     stats.ssd_restore_ms = ms;
                 }
                 // Offload full post-turn state asynchronously so multi-agent continuations survive eviction/restarts.
-                pool.offload_slot(&pool.slots[slot_idx].session);
+                if !has_images {
+                    pool.offload_slot(&pool.slots[slot_idx].session);
+                }
+                pool.enforce_ram_watermark(slot_idx);
 
                 let mtp_pct = (stats.drafted > 0).then(|| 100.0 * stats.accepted as f64 / stats.drafted as f64);
                 let active_slots = pool.active_slots();
+                let hot_ram_kv = pool.total_ram_bytes();
                 let ks = kv_store.stats();
                 let tier_note = match stats.cache_tier {
                     CacheTier::ColdSsd => format!("SSD {:.1}ms", stats.ssd_restore_ms),
@@ -1824,6 +2153,7 @@ fn engine_loop(
                         s.active_endpoint = None;
                         s.total_requests += 1;
                         s.active_cache_slots = active_slots;
+                        s.hot_ram_kv_bytes = hot_ram_kv;
                         s.ssd_entries = ks.entries;
                         s.ssd_used_bytes = ks.total_bytes;
                         match stats.cache_tier {
@@ -1922,6 +2252,7 @@ pub struct EngineJobs(std_mpsc::Receiver<Job>);
 /// Call [`run_engine_on_current_thread`] on the thread that loaded `Engine` (MLX arrays are `!Send`).
 pub fn start_http_server(
     tok_path: &std::path::Path,
+    vision: Option<Arc<VisionEncoder>>,
     host: &str,
     port: u16,
     defaults: SamplingParams,
@@ -1936,6 +2267,7 @@ pub fn start_http_server(
     let state = AppState {
         jobs: jtx.clone(),
         tok: tok.clone(),
+        vision,
         model_id,
         defaults: defaults.clone(),
         default_effort: effort,
@@ -2019,9 +2351,13 @@ pub fn serve(
 ) -> Result<()> {
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let tok = Arc::new(crate::tokenizer::Tok::load(&engine.tok_path)?);
+    let has_vision = engine.vision.is_some();
+    let kv_quant_str = engine.opts.kv_quant.as_str();
+    let max_ctx = engine.opts.max_ctx;
     let state = AppState {
         jobs: jtx,
         tok,
+        vision: engine.vision.clone(),
         model_id: MODEL_ID.to_string(),
         defaults,
         default_effort: effort,
@@ -2047,11 +2383,17 @@ pub fn serve(
                 eprintln!("  • Anthropic:        http://{addr}/v1/messages");
                 eprintln!("  • OpenAI Responses: http://{addr}/v1/responses");
                 eprintln!(
-                    "  • FlashKV Engine:   {} Hot RAM slots + {} GB NVMe SSD ({} warm snapshots, {:.1} MB)",
+                    "  • FlashKV Engine:   {} Hot RAM slots + {} GB NVMe SSD ({} warm snapshots, {:.1} MB) | KV={} | max_ctx={}",
                     cache_slots.max(1),
                     ssd_cache_gb,
                     ks.entries,
                     ks.total_bytes as f64 / 1e6,
+                    kv_quant_str,
+                    max_ctx,
+                );
+                eprintln!(
+                    "  • CPU Vision:       {}",
+                    if has_vision { "ENABLED (mmproj on Apple AMX CPU, 0 GPU VRAM)" } else { "disabled (no mmproj GGUF found)" }
                 );
                 axum::serve(listener, app).await.expect("server");
             });

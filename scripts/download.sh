@@ -4,14 +4,17 @@
 #
 #   MODEL_DIR   where to put the files (default: ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF)
 #   NGRAM       Q8_0 (default, 21.8 GB) or BF16 (41.0 GB)
+#   MMPROJ      1 (default, download 860 MB CPU mmproj vision encoder) or 0 (skip)
 #   HF_BASE     https://huggingface.co (default) or a mirror such as https://hf-mirror.com
 set -euo pipefail
 
 MODEL_DIR="${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-GSQ-RCO-GGUF}"
 NGRAM="${NGRAM:-Q8_0}"
+MMPROJ="${MMPROJ:-1}"
 HF_BASE="${HF_BASE:-https://huggingface.co}"
 REPO="ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 TOKREPO="Qwen/Qwen4-35B-A3B"
+MMPROJ_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 
 # Use the macOS system proxy when none is set in the environment.
 if [[ -z "${https_proxy:-}${HTTPS_PROXY:-}" ]] && command -v scutil >/dev/null; then
@@ -62,4 +65,7 @@ fetch "$HF_BASE/$TOKREPO/resolve/main/config.json" config.json
 fetch "$HF_BASE/$REPO/resolve/main/$MAIN" "$MAIN" 15537914144
 mkdir -p ngram
 fetch "$HF_BASE/$REPO/resolve/main/ngram/$NG" "ngram/$NG" "$NGSIZE"
+if [[ "$MMPROJ" == "1" ]]; then
+  fetch "$HF_BASE/$MMPROJ_REPO/resolve/main/mmproj-BF16.gguf" "mmproj-Qwen4-35B-A3B-BF16.gguf"
+fi
 echo "done: $MODEL_DIR"

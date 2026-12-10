@@ -1,5 +1,6 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -9,8 +10,10 @@ use qwen4::discover::ModelFiles;
 use qwen4::engine::{Engine, EngineOpts, Flow, GenParams, SpecMode};
 use qwen4::gui::GuiConfig;
 use qwen4::model::Model;
+use qwen4::model::cache::KvQuant;
 use qwen4::sampler::SamplingParams;
 use qwen4::tokenizer::{Effort, Message, StreamDecoder, Tok};
+use qwen4::vision::VisionEncoder;
 
 #[derive(Parser)]
 #[command(name = "qwen4", version, about = "Qwen4-35B-A3B (GSQ-RCO IQ3_XXS GGUF) on Apple Silicon: Rust + MLX + Metal + CPUI")]
@@ -35,6 +38,18 @@ struct Common {
     /// tokenizer.json (default: tokenizer/tokenizer.json in --model-dir)
     #[arg(long, global = true)]
     tokenizer: Option<PathBuf>,
+    /// Optional mmproj GGUF for pure-CPU vision encoding (default: auto-detected mmproj*.gguf, 0 GPU VRAM)
+    #[arg(long, global = true)]
+    mmproj: Option<PathBuf>,
+    /// Disable automatic loading of CPU mmproj vision encoder
+    #[arg(long, global = true, default_value_t = false)]
+    no_vision: bool,
+    /// KV cache quantization: q8 (default, ~48% less KV RAM & SSD) or f16
+    #[arg(long, global = true, default_value = "q8")]
+    kv_quant: String,
+    /// Hard maximum context length guard (default: 32768, 0 = unlimited)
+    #[arg(long, global = true, default_value_t = 32768)]
+    max_ctx: usize,
     /// MTP draft tokens per step for speculative decoding (0 = off). 1 is never slower than off;
     /// 2-3 is faster on code and math
     #[arg(long, global = true, default_value_t = 1)]
@@ -143,10 +158,26 @@ impl Common {
             eprintln!("warning: no n-gram table found; the PLE branch is skipped and quality drops");
         }
         let spec_mode = SpecMode::parse(&self.spec)?;
+        let kv_quant = KvQuant::parse(&self.kv_quant)?;
         let tok = Tok::load(&mf.tokenizer)?;
         eprintln!("loading {}", mf.model.display());
         let load_mtp = spec_mode.uses_mtp() && self.draft > 0;
         let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
+        let vision = if self.no_vision {
+            None
+        } else {
+            let mm_path = self.mmproj.clone().or(mf.mmproj.clone());
+            match mm_path {
+                Some(p) => match VisionEncoder::load(&p) {
+                    Ok(v) => Some(Arc::new(v)),
+                    Err(e) => {
+                        eprintln!("warning: failed to load CPU vision mmproj {}: {e:#}", p.display());
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
         let sig = qwen4::kv_store::model_fingerprint(&mf.model, &model.cfg, mf.ngram.is_some());
         let _ = qwen4::mx::pin_weights();
         Ok((
@@ -160,7 +191,10 @@ impl Common {
                     spec_mode,
                     sam_draft: self.sam_draft,
                     sam_min_match: 4,
+                    kv_quant,
+                    max_ctx: self.max_ctx,
                 },
+                vision,
             },
             sig,
         ))
@@ -176,6 +210,7 @@ fn main() -> Result<()> {
     let c = &cli.common;
     let effort = Effort::parse(&c.effort)?;
     let spec_mode = SpecMode::parse(&c.spec)?;
+    let kv_quant = KvQuant::parse(&c.kv_quant)?;
     match cli.cmd.unwrap_or(Cmd::App { host: "127.0.0.1".into(), port: 8080 }) {
         Cmd::App { host, port } => qwen4::gui::run(GuiConfig {
             initial_model_dir: c.model_dir.clone(),
@@ -186,6 +221,8 @@ fn main() -> Result<()> {
             sam_draft: c.sam_draft,
             cache_slots: c.cache_slots.clamp(1, 4),
             ssd_cache_gb: c.ssd_cache_gb,
+            kv_quant,
+            max_ctx: c.max_ctx,
             chunk: c.chunk,
             effort,
             max_tokens: c.max_tokens,
@@ -281,7 +318,12 @@ fn print_stats(st: &qwen4::engine::GenStats) {
 
 fn chat(c: &Common, effort: Effort) -> Result<()> {
     let engine = c.load()?;
-    let params = GenParams { max_tokens: c.max_tokens, sampling: c.sampling(effort) };
+    let params = GenParams {
+        max_tokens: c.max_tokens,
+        sampling: c.sampling(effort),
+        json_grammar: None,
+        images: Vec::new(),
+    };
     let mut session = engine.new_session()?;
     let mut history: Vec<Message> = Vec::new();
     let mut effort = effort;
@@ -328,6 +370,7 @@ fn chat(c: &Common, effort: Effort) -> Result<()> {
             reasoning_content: Some(reasoning),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_tokens: Vec::new(),
         });
     }
     Ok(())
@@ -335,7 +378,12 @@ fn chat(c: &Common, effort: Effort) -> Result<()> {
 
 fn run(c: &Common, effort: Effort, prompt: &str, raw: bool) -> Result<()> {
     let engine = c.load()?;
-    let params = GenParams { max_tokens: c.max_tokens, sampling: c.sampling(effort) };
+    let params = GenParams {
+        max_tokens: c.max_tokens,
+        sampling: c.sampling(effort),
+        json_grammar: None,
+        images: Vec::new(),
+    };
     let mut session = engine.new_session()?;
     let (ids, thinking) = if raw {
         (engine.tok.encode_text(prompt)?, false)
@@ -358,11 +406,21 @@ fn bench(c: &Common, prompt_len: usize, n_gen: usize) -> Result<()> {
     // warm-up compiles every kernel
     {
         let mut s = engine.new_session()?;
-        let p = GenParams { max_tokens: 4, sampling: SamplingParams { temperature: 0.0, ..Default::default() } };
+        let p = GenParams {
+            max_tokens: 4,
+            sampling: SamplingParams { temperature: 0.0, ..Default::default() },
+            json_grammar: None,
+            images: Vec::new(),
+        };
         engine.generate(&mut s, &ids[..64.min(ids.len())], &p, |_| Flow::Continue)?;
     }
     let mut s = engine.new_session()?;
-    let p = GenParams { max_tokens: n_gen, sampling: SamplingParams { temperature: 0.0, ..Default::default() } };
+    let p = GenParams {
+        max_tokens: n_gen,
+        sampling: SamplingParams { temperature: 0.0, ..Default::default() },
+        json_grammar: None,
+        images: Vec::new(),
+    };
     let t = Instant::now();
     let st = engine.generate(&mut s, &ids, &p, |_| Flow::Continue)?;
     eprintln!("total {:.2}s", t.elapsed().as_secs_f64());

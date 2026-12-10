@@ -3,9 +3,12 @@
 //! control token), and the segments are tokenized separately and concatenated.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+
+use crate::grammar::VocabBytes;
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -15,6 +18,29 @@ pub const TOOL_CALL_O: &str = "<tool_call>";
 pub const TOOL_CALL_C: &str = "</tool_call>";
 pub const TOOL_RESP_O: &str = "<tool_response>";
 pub const TOOL_RESP_C: &str = "</tool_response>";
+pub const VISION_START: &str = "<|vision_start|>";
+pub const VISION_END: &str = "<|vision_end|>";
+pub const IMAGE_PAD: &str = "<|image_pad|>";
+
+/// Tool calling policy parsed from OpenAI Chat / Anthropic Messages / OpenAI Responses requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Specific(String),
+}
+
+/// Output of chat prompt encoding when `tool_choice` prefix forcing is active.
+#[derive(Clone, Debug)]
+pub struct BuiltPrompt {
+    pub ids: Vec<u32>,
+    /// True when the prompt ends inside `<tool_call>\n` (deterministic tool forcing).
+    pub starts_in_tool: bool,
+    /// Optional pre-seeded prefix already inside `<tool_call>` (e.g. `"<function=get_weather>\n"`).
+    pub initial_tool_prefix: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolDef {
@@ -44,6 +70,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Number of `<|image_pad|>` tokens for each attached image in this message (populated after CPU vision encoding).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_tokens: Vec<usize>,
 }
 
 impl Message {
@@ -54,6 +83,7 @@ impl Message {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_tokens: Vec::new(),
         }
     }
 }
@@ -89,12 +119,16 @@ impl Effort {
 pub struct Tok {
     scaffold: tokenizers::Tokenizer,
     data: tokenizers::Tokenizer,
+    vocab_bytes: OnceLock<VocabBytes>,
     pub im_end: u32,
     pub endoftext: u32,
     pub think_open: u32,
     pub think_close: u32,
     pub tool_call_open: Option<u32>,
     pub tool_call_close: Option<u32>,
+    pub vision_start: Option<u32>,
+    pub vision_end: Option<u32>,
+    pub image_pad: Option<u32>,
 }
 
 impl Tok {
@@ -110,9 +144,18 @@ impl Tok {
             think_close: id(THINK_C)?,
             tool_call_open: scaffold.token_to_id(TOOL_CALL_O),
             tool_call_close: scaffold.token_to_id(TOOL_CALL_C),
+            vision_start: scaffold.token_to_id(VISION_START),
+            vision_end: scaffold.token_to_id(VISION_END),
+            image_pad: scaffold.token_to_id(IMAGE_PAD),
+            vocab_bytes: OnceLock::new(),
             scaffold,
             data,
         })
+    }
+
+    /// Lazily builds and caches the byte representation of every vocab token for JSON grammar masking.
+    pub fn vocab_bytes(&self, vocab_size: usize) -> &VocabBytes {
+        self.vocab_bytes.get_or_init(|| VocabBytes::build(self, vocab_size))
     }
 
     fn sp(&self, out: &mut Vec<u32>, text: &str) -> Result<()> {
@@ -151,18 +194,60 @@ impl Tok {
 
     /// Token ids for a whole conversation with optional tool definitions (Qwen4 XML tool-call format).
     pub fn encode_chat_with_tools(&self, messages: &[Message], effort: Effort, tools: &[ToolDef]) -> Result<Vec<u32>> {
+        Ok(self.encode_chat_full(messages, effort, tools, &ToolChoice::Auto, None)?.ids)
+    }
+
+    /// Full chat encoder supporting `ToolChoice` (`none`/`auto`/`required`/`specific`) and optional
+    /// JSON schema instructions, plus deterministic assistant-prefix forcing when `effort == Off`.
+    pub fn encode_chat_full(
+        &self,
+        messages: &[Message],
+        effort: Effort,
+        tools: &[ToolDef],
+        tool_choice: &ToolChoice,
+        json_schema_hint: Option<&str>,
+    ) -> Result<BuiltPrompt> {
         let mut ids = Vec::new();
         self.sp(&mut ids, &format!("{IM_START}system\n"))?;
         self.dt(&mut ids, &format!("Reasoning effort is set to {}.", effort.as_str()))?;
-        if !tools.is_empty() {
-            self.encode_tools_prompt(&mut ids, tools)?;
+        let active_tools: &[ToolDef] = if *tool_choice == ToolChoice::None { &[] } else { tools };
+        if !active_tools.is_empty() {
+            self.encode_tools_prompt(&mut ids, active_tools, tool_choice)?;
+        }
+        if let Some(hint) = json_schema_hint {
+            self.dt(&mut ids, "\n\nRespond ONLY with a valid RFC 8259 JSON object. Do not wrap in markdown fences or add extra text.")?;
+            if !hint.is_empty() {
+                self.dt(&mut ids, "\nTarget JSON Schema:\n")?;
+                self.dt(&mut ids, hint)?;
+            }
         }
         self.sp(&mut ids, &format!("{IM_END}\n"))?;
         for m in messages {
             self.encode_message(&mut ids, m, effort)?;
         }
         self.encode_generation_prompt(&mut ids, effort)?;
-        Ok(ids)
+
+        let mut starts_in_tool = false;
+        let mut initial_tool_prefix = String::new();
+        // When thinking is disabled and tool_choice forces a tool call, pre-seed the exact protocol prefix
+        // so the model is 100% guaranteed to emit the required function call!
+        if effort == Effort::Off && !active_tools.is_empty() {
+            match tool_choice {
+                ToolChoice::Required => {
+                    self.sp(&mut ids, &format!("{TOOL_CALL_O}\n"))?;
+                    starts_in_tool = true;
+                }
+                ToolChoice::Specific(name) => {
+                    self.sp(&mut ids, &format!("{TOOL_CALL_O}\n"))?;
+                    let pref = format!("<function={name}>\n");
+                    self.dt(&mut ids, &pref)?;
+                    starts_in_tool = true;
+                    initial_tool_prefix = pref;
+                }
+                _ => {}
+            }
+        }
+        Ok(BuiltPrompt { ids, starts_in_tool, initial_tool_prefix })
     }
 
     pub fn encode_message(&self, ids: &mut Vec<u32>, m: &Message, effort: Effort) -> Result<()> {
@@ -170,6 +255,16 @@ impl Tok {
         match role {
             "system" | "user" => {
                 self.sp(ids, &format!("{IM_START}{role}\n"))?;
+                if !m.image_tokens.is_empty() {
+                    let vs = self.vision_start.unwrap_or(248053);
+                    let ve = self.vision_end.unwrap_or(248054);
+                    let pad = self.image_pad.unwrap_or(248056);
+                    for &n_img in &m.image_tokens {
+                        ids.push(vs);
+                        ids.extend(std::iter::repeat_n(pad, n_img));
+                        ids.push(ve);
+                    }
+                }
                 self.dt(ids, &m.content)?;
                 self.sp(ids, &format!("{IM_END}\n"))?;
             }
@@ -226,7 +321,7 @@ impl Tok {
     pub fn is_stop(&self, id: u32) -> bool {
         id == self.im_end || id == self.endoftext
     }
-    fn encode_tools_prompt(&self, ids: &mut Vec<u32>, tools: &[ToolDef]) -> Result<()> {
+    fn encode_tools_prompt(&self, ids: &mut Vec<u32>, tools: &[ToolDef], choice: &ToolChoice) -> Result<()> {
         self.dt(ids, "\n\n# Tools\n\nYou have access to the following functions:\n\n")?;
         self.sp(ids, "<tools>\n")?;
         for t in tools {
@@ -247,10 +342,26 @@ impl Tok {
             self.dt(ids, &block)?;
         }
         self.sp(ids, "</tools>")?;
-        self.dt(
-            ids,
-            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
-        )?;
+        match choice {
+            ToolChoice::Required => {
+                self.dt(
+                    ids,
+                    "\n\nYou MUST call at least one of the available functions using the following format with NO suffix:\n\n",
+                )?;
+            }
+            ToolChoice::Specific(name) => {
+                self.dt(
+                    ids,
+                    &format!("\n\nYou MUST call the function `{name}` using the following format with NO suffix:\n\n"),
+                )?;
+            }
+            _ => {
+                self.dt(
+                    ids,
+                    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
+                )?;
+            }
+        }
         self.sp(ids, TOOL_CALL_O)?;
         self.dt(ids, "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n")?;
         self.sp(ids, TOOL_CALL_C)?;
@@ -307,78 +418,114 @@ fn format_tool_call_xml(tc: &ToolCall) -> String {
     s
 }
 
-/// Parses the body inside a single `<tool_call>...</tool_call>` block (supports both Qwen4 XML
-/// `<function=name><parameter=k>v</parameter></function>` and JSON `{"name":..., "arguments":...}`).
-pub fn parse_tool_call_body(body: &str, id: String) -> Option<ToolCall> {
+/// Parses ONE or MULTIPLE tool calls inside a `<tool_call>...</tool_call>` body.
+/// Supports:
+/// 1. Multiple Qwen4 native `<function=NAME>...</function>` XML blocks (parallel calls)
+/// 2. JSON object `{"name": ..., "arguments": ...}` OR JSON array `[{...}, {...}]` (parallel calls)
+/// 3. Multiple Pythonic call lines `func_name(k="v", ...)`
+pub fn parse_tool_calls_body(body: &str, mut next_id: impl FnMut() -> String) -> Vec<ToolCall> {
     let trimmed = body.trim();
-    // 1. Qwen4 native XML format
-    if let Some(rest) = trimmed.strip_prefix("<function=") {
-        let gt = rest.find('>')?;
-        let name = rest[..gt].trim().to_string();
-        let inner = &rest[gt + 1..];
-        let inner = inner.rsplit_once("</function>").map(|(a, _)| a).unwrap_or(inner);
-        let mut args = serde_json::Map::new();
-        let mut cursor = inner;
-        while let Some(p_start) = cursor.find("<parameter=") {
-            let after_p = &cursor[p_start + "<parameter=".len()..];
-            let Some(p_gt) = after_p.find('>') else { break };
-            let key = after_p[..p_gt].trim().to_string();
-            let val_rest = &after_p[p_gt + 1..];
-            let Some(p_end) = val_rest.find("</parameter>") else { break };
-            let raw_val = &val_rest[..p_end];
-            // Strip single leading/trailing newline per Qwen4 template `<parameter=k>\nVALUE\n</parameter>`
-            let val = raw_val.strip_prefix('\n').or_else(|| raw_val.strip_prefix("\r\n")).unwrap_or(raw_val);
-            let val = val.strip_suffix('\n').or_else(|| val.strip_suffix("\r\n")).unwrap_or(val);
-            let json_val = match serde_json::from_str::<serde_json::Value>(val) {
-                Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_) | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Null)) => v,
-                _ => serde_json::Value::String(val.to_string()),
+    let mut out = Vec::new();
+
+    // 1. Qwen4 native XML format (supports multiple parallel `<function=...>` blocks)
+    if trimmed.contains("<function=") {
+        let mut scan = trimmed;
+        while let Some(fn_start) = scan.find("<function=") {
+            let after_fn = &scan[fn_start + "<function=".len()..];
+            let Some(gt) = after_fn.find('>') else { break };
+            let name = after_fn[..gt].trim().to_string();
+            let rest = &after_fn[gt + 1..];
+            let (body_inner, next_scan) = match rest.find("</function>") {
+                Some(end) => (&rest[..end], &rest[end + "</function>".len()..]),
+                None => (rest, ""),
             };
-            args.insert(key, json_val);
-            cursor = &val_rest[p_end + "</parameter>".len()..];
-        }
-        let arguments = serde_json::Value::Object(args).to_string();
-        return Some(ToolCall { id, name, arguments });
-    }
-    // 2. Fallback JSON format: {"name": "...", "arguments": {...}} or [{"name": "...", ...}]
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        let obj = match &v {
-            serde_json::Value::Array(arr) => arr.first(),
-            other => Some(other),
-        };
-        if let Some(name) = obj.and_then(|o| o.get("name")).and_then(|n| n.as_str()) {
-            let arguments = match obj.and_then(|o| o.get("arguments")) {
-                Some(serde_json::Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "{}".into(),
-            };
-            return Some(ToolCall { id, name: name.to_string(), arguments });
-        }
-    }
-    // 3. Fallback Pythonic call format: func_name(key="value", num=3)
-    if let Some((fn_part, args_part)) = trimmed.split_once('(') {
-        let name = fn_part.trim();
-        let rest = args_part.trim();
-        if !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-            && rest.ends_with(')')
-        {
-            let inner = rest[..rest.len() - 1].trim();
             let mut args = serde_json::Map::new();
-            if !inner.is_empty() {
-                for item in split_top_level_commas(inner) {
-                    if let Some((k, v)) = item.split_once('=') {
-                        let key = k.trim().to_string();
-                        let raw_v = v.trim();
-                        let val = parse_pythonic_value(raw_v);
-                        args.insert(key, val);
+            let mut cursor = body_inner;
+            while let Some(p_start) = cursor.find("<parameter=") {
+                let after_p = &cursor[p_start + "<parameter=".len()..];
+                let Some(p_gt) = after_p.find('>') else { break };
+                let key = after_p[..p_gt].trim().to_string();
+                let val_rest = &after_p[p_gt + 1..];
+                let Some(p_end) = val_rest.find("</parameter>") else { break };
+                let raw_val = &val_rest[..p_end];
+                let val = raw_val.strip_prefix('\n').or_else(|| raw_val.strip_prefix("\r\n")).unwrap_or(raw_val);
+                let val = val.strip_suffix('\n').or_else(|| val.strip_suffix("\r\n")).unwrap_or(val);
+                let json_val = match serde_json::from_str::<serde_json::Value>(val) {
+                    Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_) | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Null)) => v,
+                    _ => serde_json::Value::String(val.to_string()),
+                };
+                args.insert(key, json_val);
+                cursor = &val_rest[p_end + "</parameter>".len()..];
+            }
+            if !name.is_empty() {
+                out.push(ToolCall {
+                    id: next_id(),
+                    name,
+                    arguments: serde_json::Value::Object(args).to_string(),
+                });
+            }
+            scan = next_scan;
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 2. Fallback JSON format: single object or array of objects
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let items: Vec<&serde_json::Value> = match &v {
+            serde_json::Value::Array(arr) => arr.iter().collect(),
+            other => vec![other],
+        };
+        for obj in items {
+            if let Some(name) = obj.get("name").and_then(|n| n.as_str()) {
+                let arguments = match obj.get("arguments") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".into(),
+                };
+                out.push(ToolCall { id: next_id(), name: name.to_string(), arguments });
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 3. Fallback Pythonic call format (supports multiple lines): func_name(key="value", num=3)
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if let Some((fn_part, args_part)) = line.split_once('(') {
+            let name = fn_part.trim();
+            let rest = args_part.trim();
+            if !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+                && rest.ends_with(')')
+            {
+                let inner = rest[..rest.len() - 1].trim();
+                let mut args = serde_json::Map::new();
+                if !inner.is_empty() {
+                    for item in split_top_level_commas(inner) {
+                        if let Some((k, v)) = item.split_once('=') {
+                            args.insert(k.trim().to_string(), parse_pythonic_value(v.trim()));
+                        }
                     }
                 }
+                out.push(ToolCall {
+                    id: next_id(),
+                    name: name.to_string(),
+                    arguments: serde_json::Value::Object(args).to_string(),
+                });
             }
-            let arguments = serde_json::Value::Object(args).to_string();
-            return Some(ToolCall { id, name: name.to_string(), arguments });
         }
     }
-    None
+    out
+}
+
+/// Convenience wrapper for parsing a single tool call body.
+pub fn parse_tool_call_body(body: &str, id: String) -> Option<ToolCall> {
+    let mut id_opt = Some(id);
+    parse_tool_calls_body(body, || id_opt.take().unwrap_or_else(|| "call_extra".into())).into_iter().next()
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {

@@ -17,10 +17,12 @@ use crate::discover::{self, AppPrefs, ModelFiles};
 use crate::engine::{CacheTier, Engine, EngineOpts, SpecMode};
 use crate::kv_store::{self, FlashKvStore};
 use crate::model::Model;
+use crate::model::cache::KvQuant;
 use crate::mx;
 use crate::sampler::SamplingParams;
 use crate::server::{MODEL_ID, Piece, RunningServer, ServerPhase, SharedTelemetry, Telemetry};
 use crate::tokenizer::{Effort, Message, Tok};
+use crate::vision::VisionEncoder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -40,6 +42,8 @@ pub struct GuiConfig {
     pub sam_draft: usize,
     pub cache_slots: usize,
     pub ssd_cache_gb: usize,
+    pub kv_quant: KvQuant,
+    pub max_ctx: usize,
     pub chunk: usize,
     pub effort: Effort,
     pub max_tokens: usize,
@@ -74,6 +78,8 @@ struct QwenApp {
     sam_draft: usize,
     cache_slots: usize,
     ssd_cache_gb: usize,
+    kv_quant: KvQuant,
+    max_ctx: usize,
     chunk: usize,
     effort: Effort,
     max_tokens: usize,
@@ -119,6 +125,12 @@ impl QwenApp {
         let sam_draft = prefs.sam_draft.unwrap_or(cfg.sam_draft).clamp(4, 16);
         let cache_slots = prefs.cache_slots.unwrap_or(cfg.cache_slots).clamp(1, 4);
         let ssd_cache_gb = prefs.ssd_cache_gb.unwrap_or(cfg.ssd_cache_gb);
+        let kv_quant = prefs
+            .kv_quant
+            .as_deref()
+            .and_then(|s| KvQuant::parse(s).ok())
+            .unwrap_or(cfg.kv_quant);
+        let max_ctx = prefs.max_ctx.unwrap_or(cfg.max_ctx);
         let (init_ssd_entries, init_ssd_bytes) = kv_store::inspect_default_disk_cache();
         let effort = prefs
             .effort
@@ -134,6 +146,8 @@ impl QwenApp {
         init_tele.sam_draft = sam_draft;
         init_tele.cache_slots = cache_slots;
         init_tele.ssd_cache_gb = ssd_cache_gb;
+        init_tele.kv_quant = kv_quant;
+        init_tele.max_ctx = max_ctx;
         init_tele.ssd_entries = init_ssd_entries;
         init_tele.ssd_used_bytes = init_ssd_bytes;
         init_tele.effort = effort;
@@ -142,6 +156,7 @@ impl QwenApp {
             init_tele.model_name = mf.display_name.clone();
             init_tele.model_dir = mf.dir.display().to_string();
             init_tele.has_ngram = mf.ngram.is_some();
+            init_tele.has_vision = mf.mmproj.is_some();
             init_tele.model_gb = mf.model_bytes as f64 / 1e9;
         }
 
@@ -160,6 +175,8 @@ impl QwenApp {
             sam_draft,
             cache_slots,
             ssd_cache_gb,
+            kv_quant,
+            max_ctx,
             chunk: cfg.chunk,
             effort,
             max_tokens: cfg.max_tokens,
@@ -187,6 +204,8 @@ impl QwenApp {
         self.prefs.sam_draft = Some(self.sam_draft);
         self.prefs.cache_slots = Some(self.cache_slots);
         self.prefs.ssd_cache_gb = Some(self.ssd_cache_gb);
+        self.prefs.kv_quant = Some(self.kv_quant.as_str().to_string());
+        self.prefs.max_ctx = Some(self.max_ctx);
         self.prefs.effort = Some(self.effort.as_str().to_string());
         self.prefs.save();
     }
@@ -244,6 +263,8 @@ impl QwenApp {
         let sam_draft = self.sam_draft;
         let cache_slots = self.cache_slots;
         let ssd_cache_gb = self.ssd_cache_gb;
+        let kv_quant = self.kv_quant;
+        let max_ctx = self.max_ctx;
         let chunk = self.chunk;
         let effort = self.effort;
         let max_tokens = self.max_tokens;
@@ -255,6 +276,7 @@ impl QwenApp {
             s.model_name = mf.display_name.clone();
             s.model_dir = mf.dir.display().to_string();
             s.has_ngram = mf.ngram.is_some();
+            s.has_vision = mf.mmproj.is_some();
             s.model_gb = mf.model_bytes as f64 / 1e9;
             s.host = host.clone();
             s.port = port;
@@ -263,6 +285,8 @@ impl QwenApp {
             s.sam_draft = sam_draft;
             s.cache_slots = cache_slots;
             s.ssd_cache_gb = ssd_cache_gb;
+            s.kv_quant = kv_quant;
+            s.max_ctx = max_ctx;
             s.active_cache_slots = 0;
             s.effort = effort;
         });
@@ -273,10 +297,21 @@ impl QwenApp {
         std::thread::Builder::new()
             .name("mlx-engine".into())
             .spawn(move || {
-                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64, FlashKvStore, u64)> {
+                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64, FlashKvStore, u64, bool)> {
                     let tok = Tok::load(&mf.tokenizer)?;
                     let load_mtp = spec_mode.uses_mtp() && draft > 0;
                     let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
+                    let vision = match mf.mmproj.as_deref() {
+                        Some(p) => match VisionEncoder::load(p) {
+                            Ok(v) => Some(Arc::new(v)),
+                            Err(e) => {
+                                eprintln!("warning: failed to load CPU vision mmproj {}: {e:#}", p.display());
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    let has_vision = vision.is_some();
                     let model_sig = kv_store::model_fingerprint(&mf.model, &model.cfg, mf.ngram.is_some());
                     let kv_store = FlashKvStore::open(
                         kv_store::default_cache_dir(),
@@ -294,7 +329,10 @@ impl QwenApp {
                             spec_mode,
                             sam_draft,
                             sam_min_match: 4,
+                            kv_quant,
+                            max_ctx,
                         },
+                        vision: vision.clone(),
                     };
                     let mut sampling = SamplingParams::default();
                     if effort == Effort::Off {
@@ -303,6 +341,7 @@ impl QwenApp {
                     }
                     let (srv, jrx) = crate::server::start_http_server(
                         &mf.tokenizer,
+                        vision,
                         &host,
                         port,
                         sampling,
@@ -311,13 +350,14 @@ impl QwenApp {
                         tele.clone(),
                         kv_store.clone(),
                     )?;
-                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig))
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision))
                 })();
                 match res {
-                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig)) => {
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision)) => {
                         let ks = kv_store.stats();
                         tele.update(|s| {
                             s.wired_gb = wired_gb;
+                            s.has_vision = has_vision;
                             s.ssd_entries = ks.entries;
                             s.ssd_used_bytes = ks.total_bytes;
                         });
@@ -439,6 +479,7 @@ impl QwenApp {
                 reasoning_content: if e.reasoning.is_empty() { None } else { Some(e.reasoning.clone()) },
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                image_tokens: Vec::new(),
             })
             .collect();
         match srv.submit_local_chat(&msgs, self.chat_effort, Some(4096)) {
@@ -840,13 +881,24 @@ impl QwenApp {
                         ui.icon(IconName::Zap).text_color(theme.accent);
                         ui.text("融合加速引擎 + FlashKV 多 Agent 分层缓存").font_semibold();
                         ui.spacer();
+                        if snap.has_vision {
+                            ui.badge("CPU 视觉 mmproj · 0 显存").tone(Tone::Accent);
+                        }
                         let kv_badge = if self.ssd_cache_gb > 0 {
                             format!(
-                                "RAM {} 槽 + SSD {} GB ({} 快照)",
-                                self.cache_slots, self.ssd_cache_gb, snap.ssd_entries
+                                "KV:{} · RAM {:.0}MB ({}槽) + SSD {}GB",
+                                snap.kv_quant.label_zh(),
+                                snap.hot_ram_kv_bytes as f64 / 1e6,
+                                self.cache_slots,
+                                self.ssd_cache_gb,
                             )
                         } else {
-                            format!("RAM {} 槽 (SSD 关闭)", self.cache_slots)
+                            format!(
+                                "KV:{} · RAM {:.0}MB ({}槽)",
+                                snap.kv_quant.label_zh(),
+                                snap.hot_ram_kv_bytes as f64 / 1e6,
+                                self.cache_slots,
+                            )
                         };
                         ui.badge(kv_badge).tone(Tone::Success);
                     });
@@ -862,15 +914,22 @@ impl QwenApp {
                             || self.sam_draft != snap.sam_draft
                             || self.draft != snap.draft
                             || self.cache_slots != snap.cache_slots
-                            || self.ssd_cache_gb != snap.ssd_cache_gb;
+                            || self.ssd_cache_gb != snap.ssd_cache_gb
+                            || self.kv_quant != snap.kv_quant
+                            || self.max_ctx != snap.max_ctx;
                         if dirty && snap.phase == ServerPhase::Running {
                             if ui.button("应用加速配置").primary().small().icon(IconName::Refresh).clicked() {
                                 self.start_server();
                             }
                         } else {
-                            ui.text(format!("SAM 爆发={} · MTP={}", self.sam_draft, self.draft))
-                                .text_sm()
-                                .text_color(theme.muted_foreground);
+                            ui.text(format!(
+                                "SAM={} · MTP={} · 上限 {}K",
+                                self.sam_draft,
+                                self.draft,
+                                self.max_ctx / 1024
+                            ))
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
                         }
                     });
                 });
@@ -878,7 +937,12 @@ impl QwenApp {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text("三合一 API 接口（同时生效）").font_semibold();
                         ui.spacer();
-                        ui.badge("Streaming + Thinking + Tools").tone(Tone::Accent);
+                        ui.badge(if snap.has_vision {
+                            "Streaming + Tools + JSON + Vision"
+                        } else {
+                            "Streaming + Tools + JSON Grammar"
+                        })
+                        .tone(Tone::Accent);
                     });
 
                     let oai_url = format!("{base}/v1/chat/completions");
@@ -1305,6 +1369,29 @@ impl QwenApp {
                             g.item(4usize, "4 GB (默认)");
                             g.item(8usize, "8 GB");
                             g.item(16usize, "16 GB");
+                        });
+                    });
+
+                    ui.row().w_fill().gap(16).children(|ui| {
+                        ui.column().gap(4).children(|ui| {
+                            ui.text("KV Cache 量化精度（Q8_0 省 ~48% 显存与 SSD，32GB 强烈推荐）")
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
+                            ui.segmented(&mut self.kv_quant).children(|g| {
+                                g.item(KvQuant::Q8, "Q8_0 (推荐)");
+                                g.item(KvQuant::F16, "FP16 (无损)");
+                            });
+                        });
+                        ui.column().gap(4).children(|ui| {
+                            ui.text("上下文上限防爆保护（防超长请求 OOM）")
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
+                            ui.segmented(&mut self.max_ctx).children(|g| {
+                                g.item(16384usize, "16K");
+                                g.item(32768usize, "32K (默认)");
+                                g.item(65536usize, "64K");
+                                g.item(131072usize, "128K");
+                            });
                         });
                     });
 

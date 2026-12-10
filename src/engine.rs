@@ -1,18 +1,21 @@
 //! Generation: chunked prefill with multi-slot prefix reuse, plain decode, and lossless hybrid
 //! speculative decoding combining `SamLookup` (Suffix Automaton burst drafting) + native MTP head.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use mlx_rs::{Array, Dtype, ops};
 
+use crate::grammar::JsonGrammar;
 use crate::kv_store::{self, FlashKvStore};
-use crate::model::cache::{MtpCache, Snapshot};
+use crate::model::cache::{KvQuant, MtpCache, Snapshot};
 use crate::model::{Cache, Logits, Model};
 use crate::mx::{self, concat, slice};
 use crate::sam::SamLookup;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::Tok;
+use crate::vision::{EncodedImage, VisionEncoder};
 
 /// Speculative decoding strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +77,12 @@ pub struct EngineOpts {
     pub spec_mode: SpecMode,
     /// Max draft tokens proposed per SamLookup hit (e.g. 8)
     pub sam_draft: usize,
-    /// Minimum suffix match length before triggering a SamLookup burst (e.g. 3)
+    /// Minimum suffix match length before triggering a SamLookup burst (e.g. 4)
     pub sam_min_match: usize,
+    /// KV cache precision (`Q8` saves ~48% KV RAM & SSD, `F16` keeps lossless FP16)
+    pub kv_quant: KvQuant,
+    /// Hard maximum context length guard (protects 32 GB Macs from runaway OOM prompts)
+    pub max_ctx: usize,
 }
 
 impl Default for EngineOpts {
@@ -86,6 +93,8 @@ impl Default for EngineOpts {
             spec_mode: SpecMode::Hybrid,
             sam_draft: 8,
             sam_min_match: 4,
+            kv_quant: KvQuant::Q8,
+            max_ctx: 32768,
         }
     }
 }
@@ -95,6 +104,8 @@ pub struct Engine {
     pub tok: Tok,
     pub tok_path: std::path::PathBuf,
     pub opts: EngineOpts,
+    /// Optional pure-CPU `mmproj` vision encoder (0 GPU VRAM).
+    pub vision: Option<Arc<VisionEncoder>>,
 }
 
 pub struct Session {
@@ -155,6 +166,10 @@ pub enum CacheTier {
 pub struct GenParams {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
+    /// Optional RFC 8259 JSON grammar constraint (`response_format: json_object | json_schema`).
+    pub json_grammar: Option<JsonGrammar>,
+    /// Optional CPU-encoded visual embeddings to inject at `<|image_pad|>` token positions.
+    pub images: Vec<EncodedImage>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,9 +232,14 @@ impl Engine {
     /// A session that decodes with MTP speculation when `speculative` (and the model has MTP).
     pub fn new_session_with(&self, speculative: bool) -> Result<Session> {
         let cfg = &self.model.cfg;
+        let q = self.opts.kv_quant;
         Ok(Session {
-            cache: Cache::new(cfg)?,
-            mtp: if self.model.mtp.is_some() && speculative { Some(MtpCache::new(cfg)?) } else { None },
+            cache: Cache::new_with_quant(cfg, q)?,
+            mtp: if self.model.mtp.is_some() && speculative {
+                Some(MtpCache::new_with_quant(cfg, q)?)
+            } else {
+                None
+            },
             last_h: None,
             snap: None,
             shared_snap: None,
@@ -239,15 +259,37 @@ impl Engine {
     }
 
     /// Feeds `tokens` to the trunk (and the MTP head's cache), returning the logits of the last one.
-    fn feed(&self, s: &mut Session, tokens: &[u32], want_logits: bool) -> Result<Option<Array>> {
+    /// When `vision` is `Some((img_tok, flat_embeds, cursor))`, visual embeddings are spliced into
+    /// every `img_tok` position across prefill chunks.
+    fn feed(
+        &self,
+        s: &mut Session,
+        tokens: &[u32],
+        want_logits: bool,
+        mut vision: Option<(u32, &[f32], &mut usize)>,
+    ) -> Result<Option<Array>> {
         let m = &self.model;
+        let d = m.cfg.n_embd;
         let chunk = self.opts.prefill_chunk.max(1);
         let mut last = None;
         let n_chunks = tokens.len().div_ceil(chunk);
         for (ci, c) in tokens.chunks(chunk).enumerate() {
             let is_last = ci + 1 == n_chunks;
             let want = if is_last && want_logits { Logits::Last } else { Logits::None };
-            let (out, _) = m.forward(&mut s.cache, c, want, false)?;
+            let chunk_vis = if let Some((img_tok, flat, ref mut cursor)) = vision {
+                let n_img = c.iter().filter(|&&t| t == img_tok).count();
+                if n_img > 0 {
+                    let start = **cursor * d;
+                    let end = ((**cursor + n_img) * d).min(flat.len());
+                    **cursor += n_img;
+                    Some((img_tok, &flat[start.min(end)..end]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (out, _) = m.forward_with_vision(&mut s.cache, c, chunk_vis, want, false)?;
             let t = c.len() as i32;
             if let Some(mtp) = s.mtp.as_mut() {
                 // pair each token with the trunk h of the position before it
@@ -357,8 +399,45 @@ impl Engine {
         model_sig: u64,
         mut on_token: impl FnMut(u32) -> Flow,
     ) -> Result<GenStats> {
+        if self.opts.max_ctx > 0 && prompt.len() >= self.opts.max_ctx {
+            return Err(anyhow!(
+                "context_length_exceeded: prompt has {} tokens, exceeds max_ctx ({})",
+                prompt.len(),
+                self.opts.max_ctx
+            ));
+        }
+        let max_gen = if self.opts.max_ctx > 0 {
+            params.max_tokens.min(self.opts.max_ctx.saturating_sub(prompt.len())).max(1)
+        } else {
+            params.max_tokens
+        };
+        let has_images = !params.images.is_empty();
+        let img_tok = self.tok.image_pad.unwrap_or(248056);
+        let flat_img: Vec<f32> = if has_images {
+            let total: usize = params.images.iter().map(|im| im.embeds.len()).sum();
+            let mut v = Vec::with_capacity(total);
+            for im in &params.images {
+                v.extend_from_slice(&im.embeds);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let mut img_cursor = 0usize;
+
         let mut st = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
-        st.cached_tokens = self.reuse_prefix(s, prompt)?;
+        if has_images {
+            // Never reuse a KV prefix that contains `<|image_pad|>` tokens from a different image!
+            let reusable = self.reuse_prefix(s, prompt)?;
+            if reusable > 0 && prompt[..reusable].contains(&img_tok) {
+                *s = self.new_session_with(s.mtp.is_some())?;
+                st.cached_tokens = 0;
+            } else {
+                st.cached_tokens = reusable;
+            }
+        } else {
+            st.cached_tokens = self.reuse_prefix(s, prompt)?;
+        }
         if st.cached_tokens > 0 {
             st.cache_tier = CacheTier::HotRam;
         }
@@ -366,12 +445,12 @@ impl Engine {
         let t0 = Instant::now();
         let shared_split = self
             .find_shared_prefix_boundary(prompt)
-            .filter(|&b| b > st.cached_tokens && b < prompt.len());
+            .filter(|&b| b > st.cached_tokens && b < prompt.len() && !prompt[..b].contains(&img_tok));
 
         let logits = if let Some(split) = shared_split {
             // Split prefill cleanly at the shared `system + tools` boundary (0 extra FLOPs) so we
             // capture a reusable branch point for sibling subagents in both Hot RAM and Cold SSD!
-            let _ = self.feed(s, &prompt[st.cached_tokens..split], false)?;
+            let _ = self.feed(s, &prompt[st.cached_tokens..split], false, None)?;
             s.shared_snap = Some((s.cache.snapshot(), s.last_h.clone()));
             if let Some(store) = kv_store {
                 if store.is_enabled() && !store.contains_exact(&prompt[..split]) {
@@ -380,24 +459,41 @@ impl Engine {
                     }
                 }
             }
-            self.feed(s, &prompt[split..], true)?.expect("logits")
+            let vis = has_images.then_some((img_tok, flat_img.as_slice(), &mut img_cursor));
+            self.feed(s, &prompt[split..], true, vis)?.expect("logits")
         } else {
-            self.feed(s, &prompt[st.cached_tokens..], true)?.expect("logits")
+            let vis = has_images.then_some((img_tok, flat_img.as_slice(), &mut img_cursor));
+            self.feed(s, &prompt[st.cached_tokens..], true, vis)?.expect("logits")
         };
 
-        s.snap = Some((s.cache.snapshot(), s.last_h.clone()));
-        // Asynchronously persist the prompt_end checkpoint to Cold NVMe SSD when worth caching (>= 64 tok).
-        if let Some(store) = kv_store {
-            if store.is_enabled() && prompt.len() >= 64 && !store.contains_exact(prompt) {
-                if let Ok(ck) = kv_store::capture_state(model_sig, &s.cache, s.last_h.as_ref(), s.mtp.as_ref()) {
-                    store.store_async(ck);
+        if !has_images {
+            s.snap = Some((s.cache.snapshot(), s.last_h.clone()));
+            // Asynchronously persist the prompt_end checkpoint to Cold NVMe SSD when worth caching (>= 64 tok).
+            if let Some(store) = kv_store {
+                if store.is_enabled() && prompt.len() >= 64 && !store.contains_exact(prompt) {
+                    if let Ok(ck) = kv_store::capture_state(model_sig, &s.cache, s.last_h.as_ref(), s.mtp.as_ref()) {
+                        store.store_async(ck);
+                    }
                 }
             }
+        } else {
+            // Do not snapshot post-image state into `snap` so subsequent requests won't collide on `<|image_pad|>`.
+            s.snap = None;
         }
         let mut sampler = Sampler::new(params.sampling.clone());
         let mut seen: Vec<u32> = Vec::new();
-        let row = logits_row(&logits, 0)?;
+        let mut grammar = params.json_grammar.clone();
+        let vocab_bytes = grammar.as_ref().map(|_| self.tok.vocab_bytes(self.model.cfg.n_vocab));
+        let greedy_fast = sampler.is_greedy() && sampler.p.presence_penalty == 0.0;
+
+        let mut row = logits_row(&logits, 0)?;
+        if let (Some(g), Some(vb)) = (&grammar, vocab_bytes) {
+            g.mask_logits(&mut row, vb, greedy_fast);
+        }
         let mut x = sampler.sample(&row, &seen);
+        if let (Some(g), Some(vb)) = (&mut grammar, vocab_bytes) {
+            g.advance_token(x, vb, self.tok.think_close);
+        }
         st.prefill_s = t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
@@ -413,9 +509,30 @@ impl Engine {
                 st.finish = "stop";
                 return false;
             }
-            st.gen_tokens < params.max_tokens
+            st.gen_tokens < max_gen
         };
         if !emit(x, &mut st, &mut seen) {
+            st.decode_s = t1.elapsed().as_secs_f64();
+            return Ok(st);
+        }
+
+        // When JSON grammar constraint is active, run clean single-step grammar-masked decoding so
+        // every token strictly obeys RFC 8259 JSON without malformed speculative bursts.
+        if let (Some(mut g), Some(vb)) = (grammar, vocab_bytes) {
+            loop {
+                st.decode_steps += 1;
+                let (out, _) = self.model.forward(&mut s.cache, &[x], Logits::Last, false)?;
+                let l = out.logits.unwrap();
+                s.last_h = Some(out.h);
+                self.eval_session(s, &[&l])?;
+                let mut r = logits_row(&l, 0)?;
+                g.mask_logits(&mut r, vb, greedy_fast);
+                x = sampler.sample(&r, &seen);
+                g.advance_token(x, vb, self.tok.think_close);
+                if !emit(x, &mut st, &mut seen) {
+                    break;
+                }
+            }
             st.decode_s = t1.elapsed().as_secs_f64();
             return Ok(st);
         }

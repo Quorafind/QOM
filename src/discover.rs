@@ -31,6 +31,12 @@ pub struct AppPrefs {
     /// Cold NVMe SSD FlashKV budget in GB (0 = disabled, default = 4)
     #[serde(default)]
     pub ssd_cache_gb: Option<usize>,
+    /// KV cache precision: "q8" (default) or "f16"
+    #[serde(default)]
+    pub kv_quant: Option<String>,
+    /// Max context length guard (default: 32768)
+    #[serde(default)]
+    pub max_ctx: Option<usize>,
 }
 
 impl AppPrefs {
@@ -74,6 +80,7 @@ pub struct ModelFiles {
     pub dir: PathBuf,
     pub model: PathBuf,
     pub ngram: Option<PathBuf>,
+    pub mmproj: Option<PathBuf>,
     pub tokenizer: PathBuf,
     pub display_name: String,
     pub model_bytes: u64,
@@ -102,6 +109,10 @@ impl ModelFiles {
         let ngram = find_in(&dir.join("ngram"), |n| n.ends_with(".gguf"))
             .or_else(|| find_in(&dir, |n| n.ends_with("00002-of-00002.gguf")))
             .or_else(|| find_in(&dir, |n| n.ends_with(".gguf") && n.to_ascii_lowercase().contains("ngram")));
+        let mmproj = find_in(&dir, |n| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("mmproj") && l.ends_with(".gguf")
+        });
 
         let display_name = model
             .file_stem()
@@ -111,7 +122,7 @@ impl ModelFiles {
         let model_bytes = std::fs::metadata(&model).map(|m| m.len()).unwrap_or(0);
         let ngram_bytes = ngram.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
 
-        Some(Self { dir, model, ngram, tokenizer, display_name, model_bytes, ngram_bytes })
+        Some(Self { dir, model, ngram, mmproj, tokenizer, display_name, model_bytes, ngram_bytes })
     }
 
     /// Resolves explicit CLI arguments or falls back to drop-in auto-discovery.
@@ -145,10 +156,15 @@ impl ModelFiles {
                 .unwrap_or_else(|| "qwen4".to_string());
             let model_bytes = std::fs::metadata(m).map(|md| md.len()).unwrap_or(0);
             let ngram_bytes = ng.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|md| md.len()).unwrap_or(0);
+            let mmproj = find_in(&dir, |n| {
+                let l = n.to_ascii_lowercase();
+                l.starts_with("mmproj") && l.ends_with(".gguf")
+            });
             return Ok(Self {
                 dir,
                 model: m.to_path_buf(),
                 ngram: ng,
+                mmproj,
                 tokenizer: tok,
                 display_name,
                 model_bytes,

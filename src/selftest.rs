@@ -434,7 +434,12 @@ pub fn run(engine: &Engine) -> Result<()> {
 
     // 4. speculative decoding is lossless (greedy)
     if engine.model.mtp.is_some() {
-        let p = GenParams { max_tokens: 48, sampling: SamplingParams { temperature: 0.0, ..Default::default() } };
+        let p = GenParams {
+            max_tokens: 48,
+            sampling: SamplingParams { temperature: 0.0, ..Default::default() },
+            json_grammar: None,
+            images: Vec::new(),
+        };
         let prompt = engine.tok.encode_chat(&[crate::tokenizer::Message::new("user", "List the first ten prime numbers, separated by commas.")], crate::tokenizer::Effort::Off)?;
         let mut plain = Vec::new();
         let mut s0 = engine.new_session_with(false)?;

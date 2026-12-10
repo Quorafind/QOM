@@ -55,6 +55,19 @@ impl Model {
     /// Runs `tokens` (positions cache.pos ..) through the trunk, updating `cache`.
     /// With `checkpoint`, records what `Cache::rollback` needs to keep only a prefix of them.
     pub fn forward(&self, cache: &mut Cache, tokens: &[u32], want: Logits, checkpoint: bool) -> Result<(Output, Option<Checkpoint>)> {
+        self.forward_with_vision(cache, tokens, None, want, checkpoint)
+    }
+
+    /// Like [`forward`], optionally replacing every `image_token_id` embedding row with pre-encoded
+    /// CPU vision embeddings `vision_embeds` (`[n_img_in_chunk, D]` f32).
+    pub fn forward_with_vision(
+        &self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        vision: Option<(u32, &[f32])>,
+        want: Logits,
+        checkpoint: bool,
+    ) -> Result<(Output, Option<Checkpoint>)> {
         let cfg = &self.cfg;
         let t = tokens.len() as i32;
         ensure!(t > 0, "empty batch");
@@ -71,8 +84,28 @@ impl Model {
         };
         cache.tokens.extend_from_slice(tokens);
 
-        let x = self.embed(tokens)?; // [T, D]
         let d = cfg.n_embd as i32;
+        let x = if let Some((img_tok, img_flat)) = vision {
+            if !img_flat.is_empty() && tokens.contains(&img_tok) {
+                let text_emb = self.embed(tokens)?; // [T, D] f32
+                let mut host = mx::to_vec_f32(&text_emb)?;
+                let d_us = cfg.n_embd;
+                let mut img_row = 0usize;
+                let max_rows = img_flat.len() / d_us;
+                for (ti, &tok) in tokens.iter().enumerate() {
+                    if tok == img_tok && img_row < max_rows {
+                        host[ti * d_us..(ti + 1) * d_us]
+                            .copy_from_slice(&img_flat[img_row * d_us..(img_row + 1) * d_us]);
+                        img_row += 1;
+                    }
+                }
+                Array::from_slice(&host, &[t, d])
+            } else {
+                self.embed(tokens)?
+            }
+        } else {
+            self.embed(tokens)?
+        };
         let hc = cfg.hc as i32;
         let mut res = ops::broadcast_to(&reshape(&x, &[t, 1, d])?, &[t, hc, d])?;
 
@@ -289,24 +322,18 @@ impl Model {
         };
 
         let n_kv = pos0 + t as usize;
-        kv.ensure_capacity(n_kv)?;
-        kv.k = mx::slice_update(&kv.k, &kh, 2, pos0 as i32)?;
-        kv.v = mx::slice_update(&kv.v, &vh, 2, pos0 as i32)?;
-        kv.idx_raw = mx::slice_update(&kv.idx_raw, &k_raw, 0, pos0 as i32)?;
-        kv.len = n_kv;
+        kv.update_kv(&kh, &vh, &k_raw, pos0)?;
 
-        let keys = slice(&kv.k, 2, 0, n_kv as i32)?;
-        let vals = slice(&kv.v, 2, 0, n_kv as i32)?;
-        let (qh, keys, vals) = if attn_f32 {
-            (astype(&qh, Dtype::Float32)?, astype(&keys, Dtype::Float32)?, astype(&vals, Dtype::Float32)?)
-        } else {
-            (qh, keys, vals)
-        };
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
-
         let max_dense = cfg.idx_budget + cfg.kpool - 1;
         let out = if n_kv <= max_dense {
             // every query keeps all of its visible cells: plain causal attention
+            let (keys, vals) = kv.get_kv_dense(n_kv)?;
+            let (qh, keys, vals) = if attn_f32 {
+                (astype(&qh, Dtype::Float32)?, astype(&keys, Dtype::Float32)?, astype(&vals, Dtype::Float32)?)
+            } else {
+                (qh, keys, vals)
+            };
             if t == 1 {
                 mlx_rs::fast::scaled_dot_product_attention(&qh, &keys, &vals, scale, None, None)?
             } else {
@@ -323,8 +350,15 @@ impl Model {
             let s = ops::maximum(&s, &scalar(0.0))?.sum_axis(0, false)?;
             let s = ops::multiply(&s, &scalar(1.0 / (cfg.idx_dim as f32).sqrt()))?; // [T, n_pool]
             if t == 1 {
-                self.sparse_decode(&qh, &keys, &vals, &s, n_kv, scale)?
+                // Sparse QSA decode: gather INT8 cells first, dequantize ONLY the picked ~2048 cells!
+                self.sparse_decode(&qh, kv, &s, n_kv, scale, attn_f32)?
             } else {
+                let (keys, vals) = kv.get_kv_dense(n_kv)?;
+                let (qh, keys, vals) = if attn_f32 {
+                    (astype(&qh, Dtype::Float32)?, astype(&keys, Dtype::Float32)?, astype(&vals, Dtype::Float32)?)
+                } else {
+                    (qh, keys, vals)
+                };
                 let mask = self.sparse_mask(&s, pos0, t as usize, n_kv)?;
                 mlx_rs::fast::scaled_dot_product_attention(&qh, &keys, &vals, scale, ScaledDotProductAttentionMask::Array(&mask), None)?
             }
@@ -354,8 +388,8 @@ impl Model {
         slice(&kv.pooled, 0, 0, n_pool as i32)
     }
 
-    /// Decode step with selection: gather the picked cells and attend to them.
-    fn sparse_decode(&self, q: &Array, keys: &Array, vals: &Array, score: &Array, n_kv: usize, scale: f32) -> Result<Array> {
+    /// Decode step with selection: gather the picked cells (in INT8 if Q8 KV!) and attend to them.
+    fn sparse_decode(&self, q: &Array, kv: &cache::AttnCache, score: &Array, n_kv: usize, scale: f32, attn_f32: bool) -> Result<Array> {
         let cfg = &self.cfg;
         let kp = cfg.kpool;
         let n_pool = n_kv / kp; // all complete pools are visible to the last token
@@ -372,9 +406,13 @@ impl Model {
             let tail: Vec<i32> = (tail0..n_kv).map(|c| c as i32).collect();
             cells = concat(&[&cells, &Array::from_slice(&tail, &[tail.len() as i32])], 0)?;
         }
-        let k = keys.take_axis(&cells, 2)?;
-        let v = vals.take_axis(&cells, 2)?;
-        Ok(mlx_rs::fast::scaled_dot_product_attention(q, &k, &v, scale, None, None)?)
+        let (k, v) = kv.gather_kv(&cells)?;
+        let (q, k, v) = if attn_f32 {
+            (astype(q, Dtype::Float32)?, astype(&k, Dtype::Float32)?, astype(&v, Dtype::Float32)?)
+        } else {
+            (q.clone(), k, v)
+        };
+        Ok(mlx_rs::fast::scaled_dot_product_attention(&q, &k, &v, scale, None, None)?)
     }
 
     /// Prefill with selection: boolean [T, n_kv] mask of the cells each query keeps.

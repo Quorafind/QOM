@@ -19,13 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use mlx_rs::{Array, Dtype};
 
-use crate::model::cache::{AttnCache, GdnState, MtpCache, PleState};
+use crate::model::cache::{AttnCache, GdnState, KvQuant, MtpCache, PleState};
 use crate::model::config::Config;
 use crate::model::Cache;
 use crate::mx::{self, slice};
 
 const MAGIC: &[u8; 4] = b"QFKV";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Align every header and tensor payload to 4 KiB SSD pages (following MFlashKV 4 KiB page layout).
 const PAGE_SIZE: usize = 4096;
 
@@ -94,12 +94,17 @@ const TAG_MTP_K: u16 = 9;
 const TAG_MTP_V: u16 = 10;
 const TAG_MTP_IDX: u16 = 11;
 const TAG_MTP_POOL: u16 = 12;
+const TAG_ATTN_KS: u16 = 13;
+const TAG_ATTN_VS: u16 = 14;
+const TAG_MTP_KS: u16 = 15;
+const TAG_MTP_VS: u16 = 16;
 
 fn dtype_to_code(dt: Dtype) -> Result<u8> {
     match dt {
         Dtype::Float32 => Ok(1),
         Dtype::Float16 => Ok(2),
         Dtype::Bfloat16 => Ok(3),
+        Dtype::Int8 => Ok(4),
         other => bail!("unsupported FlashKV dtype {other:?}"),
     }
 }
@@ -109,6 +114,7 @@ fn code_to_dtype(code: u8) -> Result<Dtype> {
         1 => Ok(Dtype::Float32),
         2 => Ok(Dtype::Float16),
         3 => Ok(Dtype::Bfloat16),
+        4 => Ok(Dtype::Int8),
         other => bail!("unknown FlashKV dtype code {other}"),
     }
 }
@@ -119,6 +125,7 @@ pub struct CapturedCheckpoint {
     pub key_hash: u64,
     pub pos: usize,
     pub has_mtp: bool,
+    pub kv_quant: KvQuant,
     pub tokens: Vec<u32>,
     blobs: Vec<TensorBlob>,
 }
@@ -137,7 +144,7 @@ pub fn capture_state(
     }
     let tokens = cache.tokens[..pos].to_vec();
     let key_hash = fnv1a_tokens(&tokens);
-    let mut blobs = Vec::with_capacity(cache.gdn.len() * 2 + cache.attn.len() * 4 + 8);
+    let mut blobs = Vec::with_capacity(cache.gdn.len() * 2 + cache.attn.len() * 6 + 10);
 
     let push_arr = |blobs: &mut Vec<TensorBlob>, tag: u16, layer: usize, arr: &Array| -> Result<()> {
         let (shape, dt, bytes) = mx::to_raw_bytes(arr)?;
@@ -158,6 +165,10 @@ pub fn capture_state(
             if len > 0 {
                 push_arr(&mut blobs, TAG_ATTN_K, il, &slice(&a.k, 2, 0, len)?)?;
                 push_arr(&mut blobs, TAG_ATTN_V, il, &slice(&a.v, 2, 0, len)?)?;
+                if let (Some(ks), Some(vs)) = (&a.k_s, &a.v_s) {
+                    push_arr(&mut blobs, TAG_ATTN_KS, il, &slice(ks, 2, 0, len)?)?;
+                    push_arr(&mut blobs, TAG_ATTN_VS, il, &slice(vs, 2, 0, len)?)?;
+                }
                 push_arr(&mut blobs, TAG_ATTN_IDX, il, &slice(&a.idx_raw, 0, 0, len)?)?;
             }
             if np > 0 {
@@ -177,6 +188,10 @@ pub fn capture_state(
         if len > 0 {
             push_arr(&mut blobs, TAG_MTP_K, 0, &slice(&m.attn.k, 2, 0, len)?)?;
             push_arr(&mut blobs, TAG_MTP_V, 0, &slice(&m.attn.v, 2, 0, len)?)?;
+            if let (Some(ks), Some(vs)) = (&m.attn.k_s, &m.attn.v_s) {
+                push_arr(&mut blobs, TAG_MTP_KS, 0, &slice(ks, 2, 0, len)?)?;
+                push_arr(&mut blobs, TAG_MTP_VS, 0, &slice(vs, 2, 0, len)?)?;
+            }
             push_arr(&mut blobs, TAG_MTP_IDX, 0, &slice(&m.attn.idx_raw, 0, 0, len)?)?;
         }
         if np > 0 {
@@ -187,7 +202,7 @@ pub fn capture_state(
         false
     };
 
-    Ok(CapturedCheckpoint { model_sig, key_hash, pos, has_mtp, tokens, blobs })
+    Ok(CapturedCheckpoint { model_sig, key_hash, pos, has_mtp, kv_quant: cache.quant, tokens, blobs })
 }
 
 /// Restores a complete `Cache`, `last_h`, and optional `MtpCache` from a `.fkv` file on SSD.
@@ -195,15 +210,23 @@ pub fn restore_state_from_file(
     path: &Path,
     cfg: &Config,
     want_mtp: bool,
+    want_quant: KvQuant,
 ) -> Result<(Cache, Option<Array>, Option<MtpCache>)> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let header = read_header(&mut f)?;
+    if header.kv_quant != want_quant {
+        bail!("FlashKV quant mismatch ({:?} vs {:?})", header.kv_quant, want_quant);
+    }
 
-    let mut cache = Cache::new(cfg)?;
+    let mut cache = Cache::new_with_quant(cfg, header.kv_quant)?;
     cache.pos = header.pos;
     cache.tokens = header.tokens;
     let mut last_h: Option<Array> = None;
-    let mut mtp = if want_mtp && header.has_mtp { Some(MtpCache::new(cfg)?) } else { None };
+    let mut mtp = if want_mtp && header.has_mtp {
+        Some(MtpCache::new_with_quant(cfg, header.kv_quant)?)
+    } else {
+        None
+    };
     if let Some(m) = mtp.as_mut() {
         m.pos = header.pos;
     }
@@ -255,6 +278,24 @@ pub fn restore_state_from_file(
                     a.len = len;
                 }
             }
+            TAG_ATTN_KS => {
+                if let Some(a) = cache.attn.get_mut(il).and_then(|o| o.as_mut()) {
+                    let len = arr.shape()[2] as usize;
+                    a.ensure_capacity(len)?;
+                    if let Some(ks) = a.k_s.as_ref() {
+                        a.k_s = Some(mx::slice_update(ks, &arr, 2, 0)?);
+                    }
+                }
+            }
+            TAG_ATTN_VS => {
+                if let Some(a) = cache.attn.get_mut(il).and_then(|o| o.as_mut()) {
+                    let len = arr.shape()[2] as usize;
+                    a.ensure_capacity(len)?;
+                    if let Some(vs) = a.v_s.as_ref() {
+                        a.v_s = Some(mx::slice_update(vs, &arr, 2, 0)?);
+                    }
+                }
+            }
             TAG_ATTN_IDX => {
                 if let Some(a) = cache.attn.get_mut(il).and_then(|o| o.as_mut()) {
                     let len = arr.shape()[0] as usize;
@@ -291,6 +332,24 @@ pub fn restore_state_from_file(
                     m.attn.ensure_capacity(len)?;
                     m.attn.v = mx::slice_update(&m.attn.v, &arr, 2, 0)?;
                     m.attn.len = len;
+                }
+            }
+            TAG_MTP_KS => {
+                if let Some(m) = mtp.as_mut() {
+                    let len = arr.shape()[2] as usize;
+                    m.attn.ensure_capacity(len)?;
+                    if let Some(ks) = m.attn.k_s.as_ref() {
+                        m.attn.k_s = Some(mx::slice_update(ks, &arr, 2, 0)?);
+                    }
+                }
+            }
+            TAG_MTP_VS => {
+                if let Some(m) = mtp.as_mut() {
+                    let len = arr.shape()[2] as usize;
+                    m.attn.ensure_capacity(len)?;
+                    if let Some(vs) = m.attn.v_s.as_ref() {
+                        m.attn.v_s = Some(mx::slice_update(vs, &arr, 2, 0)?);
+                    }
                 }
             }
             TAG_MTP_IDX => {
@@ -345,6 +404,7 @@ struct FileHeader {
     key_hash: u64,
     pos: usize,
     has_mtp: bool,
+    kv_quant: KvQuant,
     tokens: Vec<u32>,
     descs: Vec<TensorDesc>,
     payload_offset: usize,
@@ -375,7 +435,8 @@ fn write_checkpoint_file(path: &Path, ck: &CapturedCheckpoint) -> Result<u64> {
     hdr.extend_from_slice(&ck.model_sig.to_le_bytes());
     hdr.extend_from_slice(&ck.key_hash.to_le_bytes());
     hdr.extend_from_slice(&(ck.pos as u32).to_le_bytes());
-    hdr.push(u8::from(ck.has_mtp));
+    let flags = u8::from(ck.has_mtp) | (if ck.kv_quant == KvQuant::Q8 { 2 } else { 0 });
+    hdr.push(flags);
     hdr.extend_from_slice(&[0u8; 3]);
     hdr.extend_from_slice(&(ck.tokens.len() as u32).to_le_bytes());
     hdr.extend_from_slice(&(ck.blobs.len() as u32).to_le_bytes());
@@ -428,7 +489,9 @@ fn read_header(f: &mut File) -> Result<FileHeader> {
     let model_sig = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
     let key_hash = u64::from_le_bytes(fixed[16..24].try_into().unwrap());
     let pos = u32::from_le_bytes(fixed[24..28].try_into().unwrap()) as usize;
-    let has_mtp = fixed[28] != 0;
+    let flags = fixed[28];
+    let has_mtp = (flags & 1) != 0;
+    let kv_quant = if (flags & 2) != 0 { KvQuant::Q8 } else { KvQuant::F16 };
     let n_tokens = u32::from_le_bytes(fixed[32..36].try_into().unwrap()) as usize;
     let n_descs = u32::from_le_bytes(fixed[36..40].try_into().unwrap()) as usize;
     let payload_offset = u64::from_le_bytes(fixed[40..48].try_into().unwrap()) as usize;
@@ -469,7 +532,7 @@ fn read_header(f: &mut File) -> Result<FileHeader> {
         cur += 16;
         descs.push(TensorDesc { tag, layer, dtype_code, shape, offset, byte_len });
     }
-    Ok(FileHeader { model_sig, key_hash, pos, has_mtp, tokens, descs, payload_offset })
+    Ok(FileHeader { model_sig, key_hash, pos, has_mtp, kv_quant, tokens, descs, payload_offset })
 }
 
 #[derive(Clone, Debug)]
@@ -744,6 +807,7 @@ mod tests {
             key_hash: fnv1a_tokens(&[1, 2, 3, 4]),
             pos: 4,
             has_mtp: false,
+            kv_quant: KvQuant::Q8,
             tokens: vec![1, 2, 3, 4],
             blobs: vec![TensorBlob {
                 tag: TAG_LAST_H,

@@ -14,9 +14,14 @@
   - **Anthropic Messages**：`POST /v1/messages`、`POST /v1/messages/count_tokens`（原生兼容 **Claude Code**、Anthropic SDK）
   - **OpenAI Responses**：`POST /v1/responses`（支持 `previous_response_id` 会话状态，兼容 **Codex CLI**、Responses SDK）
 - **零 GPU 占用的原生桌面 UI（cpui）**：CPU 软渲染界面，不与 MLX / Metal 争抢 GPU 队列与显存带宽；内置实时吞吐/MTP 接受率监控、一键复制地址与配置片段、内置流式对话测试、实时请求日志、拖拽切换模型。
-- **融合无损加速引擎（SamLookup + 原生 MTP + LRU 多会话缓存）**：
+- **融合无损加速引擎（SamLookup + 原生 MTP + FlashKV + Q8_0 KV）**：
   - **SamLookup 后缀自动机**：O(1) 实时匹配对话与代码上下文，在代码改写、重构、JSON 场景单步爆发验证 4–12 个 token（零额外权重、100% 无损）；未命中时无缝回退至**原生 MTP 投机解码**（并采用延迟批量 MTP 同步，SAM 爆发期间零 MTP 开销）。
   - **FlashKV 多 Agent 分层 KV 引擎（Hot RAM + Cold NVMe SSD）**：参考 [MiniMax MFlashKV](https://github.com/MiniMax-AI/MFlashKV) 的冷热分层与 4 KiB 页对齐思路，内置 1–4 槽 Hot RAM LRU 池 + 异步 NVMe SSD 落盘（`~/Library/Caches/QOM/flashkv/`），并自动在共享 `System + Tools` 边界切分快照——子 Agent 首轮即命中共享前缀，被淘汰或重启后的暂停 Agent 几十毫秒无损恢复全量状态。
+  - **高可用内存防护（`Q8_0` KV 量化 + Hot RAM 水位线 + `max_ctx`）**：默认开启逐向量 `Q8_0` INT8 量化 KV Cache（省 ~48% KV 内存与 SSD 空间，QSA 稀疏解码先在 INT8 空间 gather 再仅对选中 ~2048 cell 反量化）；叠加 Hot RAM KV 水位线（32 GB Mac 自动限制 1.5 GB，超限自动异步落盘并释放 Metal 缓冲）与硬上下文上限保护。
+- **生产级工具调用与结构化输出**：
+  - 支持**单轮并行多工具调用**（Parallel Tool Calls）、三大协议统一 `tool_choice` 强制约束（`none` / `auto` / `required` / 指定函数名，含前缀强制注入），以及零依赖 **RFC 8259 JSON 语法约束采样器（`JsonGrammar`）**，对 `response_format` (`json_object` / `json_schema`) 与 OpenAI Responses `text.format` 100% 保证合法 JSON 输出。
+- **纯 CPU 视觉编码器（`mmproj`，0 GPU 显存占用）**：
+  - 模型目录放入 `mmproj-Qwen4-35B-A3B-BF16.gguf` 即自动挂载，27 层 Qwen4 ViT 全部运行在 Apple AMX CPU（`Accelerate` `cblas_sgemm` + `rayon`），**0 字节 GPU 显存占用**；OpenAI `image_url`、Anthropic `image` 与 Responses `input_image` 均可直接传报错截图。
 - **极致调优的 MLX + Metal 4 内核**：
   - 全链路手写融合量化 GEMV / GEMM / MoE 专家内核（原生直读 IQ1_M…Q8_0 / BF16 / F32 GGUF，无需转换）；
   - 单次 kernel 启动的 Gated DeltaNet 递推、融合 QSA / RMSNorm / RoPE / SiLU-Mul、零分配 `FastKernel` 派发。
@@ -98,9 +103,11 @@ curl http://127.0.0.1:8080/v1/responses \
 
 - 支持 `previous_response_id` 多轮续接、`tools` / `function_call` / `function_call_output` 及完整 Responses SSE 事件流（`response.created`、`response.output_text.delta`、`response.reasoning_summary_text.delta`、`response.function_call_arguments.delta`、`response.completed`）。
 
-### 4. 原生 Tool Calling
+### 4. 原生并行 Tool Calling、JSON Grammar 与 CPU 视觉截图
 
-自动按 Qwen4 原生模板（`<tool_call>` / `<function=...>` / `<parameter=...>` 与 `<tool_response>`）编码与流式拦截解析，同时兼容 JSON 回退格式，在 OpenAI Chat、Anthropic Messages 与 OpenAI Responses 三个接口下统一可用。
+- **并行多工具调用 + `tool_choice`**：按 Qwen4 原生模板（`<tool_call>` / `<function=...>` / `<parameter=...>`）流式拦截解析多个并行函数调用（同时兼容 JSON 与 Pythonic 回退格式），支持 `tool_choice: "none" | "auto" | "required" | {"type":"function","function":{"name":"..."}}`（OpenAI）与 `{"type":"any"|"tool","name":"..."}`（Anthropic）。
+- **JSON 语法约束采样**：传入 OpenAI `response_format: {"type":"json_object"|"json_schema"}` 或 Responses `text.format`，解码器通过 RFC 8259 下推自动机掩码 logits，100% 输出合法 JSON，无 Markdown 围栏或多余废话。
+- **纯 CPU 视觉编码（0 显存）**：在模型目录放入 `mmproj-Qwen4-35B-A3B-BF16.gguf`（`scripts/download.sh` 默认一并下载），即可通过 OpenAI `image_url`、Anthropic `image` 或 Responses `input_image` 直接传报错截图，27 层 ViT 全程走 Apple AMX CPU，不占主模型 GPU 显存。
 
 ---
 
@@ -169,9 +176,11 @@ curl http://127.0.0.1:8080/v1/responses \
 |---|---|
 | `src/gui.rs` | 基于 `cpui` 的原生 CPU 渲染桌面应用（零 GPU 占用、实时监控、对话测试、日志与拖拽切模） |
 | `src/discover.rs` | 本地模型解析、最近模型与偏好持久化（`prefs.json`）及 CLI 路径回退 |
-| `src/server.rs` | 三合一 Axum HTTP 网关（OpenAI Chat + Anthropic Messages + OpenAI Responses + SSE + Tool Calling） |
-| `src/tokenizer.rs` | Qwen4 分段编码与原生 `<tool_call>` / `<tool_response>` 编码解析 |
-| `src/kv_store.rs` | `FlashKV` 多 Agent 分层 KV 引擎（4 KiB 页对齐 NVMe SSD 异步落盘/恢复 + LRU 磁盘配额管理） |
+| `src/server.rs` | 三合一 Axum HTTP 网关（OpenAI Chat + Anthropic Messages + OpenAI Responses + 并行 Tool Calling + 截图输入） |
+| `src/grammar.rs` | 零依赖 RFC 8259 JSON 下推自动机语法约束采样器（`response_format` 100% 合法 JSON 保证） |
+| `src/vision.rs` | 纯 CPU Qwen4 27 层 ViT + 2×2 空间合并视觉编码器（`Accelerate` AMX `cblas_sgemm`，0 GPU 显存） |
+| `src/tokenizer.rs` | Qwen4 分段编码、`ToolChoice` 强制前缀、多工具解析与视觉 `<\|image_pad\|>` 注入 |
+| `src/kv_store.rs` | `FlashKV` 多 Agent 分层 KV 引擎（支持 Q8_0 / FP16 的 4 KiB 页对齐 NVMe SSD 落盘/恢复 + LRU 配额） |
 | `src/sam.rs` | 在线后缀自动机（`SamLookup`），O(1) 上下文最长后缀检索爆发草稿 |
 | `src/engine.rs` | Prefill / Decode / `SamLookup + MTP` 混合无损投机解码与前缀状态复用 |
 | `src/model/` | `qwen4exp` 完整前向（4 路 Hyper-Connection、GDN、QSA 稀疏注意力、256-top8 MoE、PLE、MTP 与回滚） |

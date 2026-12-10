@@ -159,6 +159,7 @@ pub fn to_raw_bytes(a: &Array) -> Result<(Vec<i32>, Dtype, Vec<u8>)> {
         Dtype::Float32 => unsafe { mlx_sys::mlx_array_data_float32(c.as_ptr()) as *const u8 },
         Dtype::Float16 => unsafe { mlx_sys::mlx_array_data_float16(c.as_ptr()) as *const u8 },
         Dtype::Bfloat16 => unsafe { mlx_sys::mlx_array_data_bfloat16(c.as_ptr()) as *const u8 },
+        Dtype::Int8 => unsafe { mlx_sys::mlx_array_data_int8(c.as_ptr()) as *const u8 },
         other => bail!("to_raw_bytes: unsupported dtype {other:?}"),
     };
     if ptr.is_null() {
@@ -168,11 +169,12 @@ pub fn to_raw_bytes(a: &Array) -> Result<(Vec<i32>, Dtype, Vec<u8>)> {
     Ok((shape, dt, bytes))
 }
 
-/// Creates a new MLX array directly from contiguous raw bytes (Float16 / Float32 / Bfloat16).
+/// Creates a new MLX array directly from contiguous raw bytes (Float16 / Float32 / Bfloat16 / Int8).
 pub fn from_raw_bytes(bytes: &[u8], shape: &[i32], dt: Dtype) -> Result<Array> {
     let elem_size = match dt {
         Dtype::Float32 => 4usize,
         Dtype::Float16 | Dtype::Bfloat16 => 2usize,
+        Dtype::Int8 => 1usize,
         other => bail!("from_raw_bytes: unsupported dtype {other:?}"),
     };
     let expected: usize = shape.iter().map(|&d| d as usize).product::<usize>() * elem_size;
