@@ -1,6 +1,8 @@
 # QOM (Qwen 4 on MAC) — Apple Silicon 原生 Rust + MLX 推理与桌面网关
 
-一个**纯 Rust** 实现的 Qwen4-35B-A3B（GSQ-RCO `IQ3_XXS` GGUF）Apple Silicon 高性能推理引擎，结合原生 CPU 渲染界面框架 [**cpui**](https://cpui.io)（零 GPU 显存/算力抢占）与**三合一本地 API 网关**：
+> [GitHub](https://github.com/Quorafind/QOM) · [Linux.do 社区](https://linux.do) · [cpui 官网](https://cpui.io) · [模型权重（ISTA-DASLab GGUF）](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Qwen4 官方模型](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Apple MLX](https://github.com/ml-explore/mlx)
+
+一个**纯 Rust** 实现的 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)（[GSQ-RCO `IQ3_XXS` GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)）Apple Silicon 高性能推理引擎，结合原生 CPU 渲染界面框架 [**cpui**](https://cpui.io)（零 GPU 显存/算力抢占）与**三合一本地 API 网关**：
 
 - **打开即选、零配置启动**：双击打开 `QOM.app`，直接通过原生文件选择器选中任意本地模型目录或 `.gguf` 文件（也支持直接拖进窗口），自动记住最近使用记录，无需手动挪动模型目录或敲命令行。
 - **三大协议原生同开**（同一端口 `http://127.0.0.1:8080`，完整支持 Streaming SSE、Thinking/Reasoning 与原生 Tool Calling）：
@@ -111,8 +113,29 @@ curl http://127.0.0.1:8080/v1/responses \
 | Decode（**`SAM + MTP` 混合加速**，`sam=12, draft=2`） | 代码改写/重构 **144.2 tok/s**（8.24 tok/step，较基线 **2.95×**） |
 | 模型加载 | 5 – 8 秒 |
 
-- **MTP 无损验证**：草稿全部由主干并行验证，不匹配即时回滚 KV Cache、DeltaNet 与卷积状态，输出分布与不开 MTP 完全一致。
+- **MTP / SAM 无损验证**：所有草稿均由主干单次并行验证，不匹配即时回滚 KV Cache、DeltaNet 与卷积状态，贪心输出与关闭投机 **100% 逐字一致**。
 - **质量与稳定性**：`quant_selftest` 18 种量化格式 0 误差通过；`qwen4 selftest`（内核、分块、回滚、困惑度、MTP 无损）100% 通过。
+
+---
+
+## 推荐设置（界面内一键切换，自动保存）
+
+| 使用场景 | 加速模式 | SamLookup 爆发 | MTP Draft | LRU 缓存槽位 | Reasoning Effort | 说明 |
+|---|---|---:|---:|---:|---|---|
+| **日常综合（默认推荐）** | **SAM + MTP 混合** | `8` | `1` | `3` | `High` / `Low` | 常规原创 66–72 tok/s，代码改写/JSON 自动爆发到 120+ tok/s |
+| **Claude Code / Codex / 代码重构** | **SAM + MTP 混合** | `12` | `2` | `3` 或 `4` | `Low` / `High` | 大段代码编辑最高 **144+ tok/s**；多槽位防止主线程与子 Agent 互相清空 KV |
+| **纯数学 / 复杂逻辑推理** | 原生 MTP 或 混合 | `8` | `2` 或 `3` | `2` | `High` / `XHigh` | 推理链接受率 ~90%+，MTP `2~3` 稳定 81–85 tok/s |
+| **中文长文 / 散文写作** | 原生 MTP | — | `1` | `2` | `Off` / `Low` | 散文随机性较高，`draft=1` 收益最稳 |
+| **24 GB 内存吃紧机型** | SamLookup（或混合 `draft=1`） | `8` | `0` 或 `1` | `1` 或 `2` | `Low` | 减少缓存槽位与 MTP Cache 占用，避免触发系统 swap |
+
+### 客户端快速接入对照
+
+| 客户端 / 工具 | 接口路径 | 推荐配置 |
+|---|---|---|
+| **Claude Code** | `POST /v1/messages`（含 `count_tokens`） | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude` |
+| **Codex CLI** | `POST /v1/responses` | Base URL：`http://127.0.0.1:8080/v1`，API Key 任意（支持 `previous_response_id`） |
+| **Cursor / OpenCode / Roo Code / Cline** | `POST /v1/chat/completions` | Base URL：`http://127.0.0.1:8080/v1`，Model：`qwen4-35b-a3b-gsq-rco-iq3_xxs` |
+| **Cherry Studio / ChatBox / NextChat** | OpenAI 或 Anthropic 均可 | 填 `http://127.0.0.1:8080/v1`（OpenAI）或 `http://127.0.0.1:8080`（Anthropic） |
 
 ---
 
@@ -151,6 +174,14 @@ curl http://127.0.0.1:8080/v1/responses \
 | `src/gguf.rs`, `src/quant/` | mmap GGUF v3 解析与 18 种 ggml 量化格式 CPU 参考实现 |
 | `scripts/build-app.sh` | 一键打包并签名 `dist/QOM.app` |
 | `scripts/download.sh` | 模型与 PLE N-gram 表断点续传下载脚本 |
+
+## 相关链接与社区参考
+
+- 社区讨论：[Linux.do](https://linux.do)
+- 原生 CPU UI 框架：[cpui](https://cpui.io)（[DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)）
+- 模型权重与分词器：[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- 底层框架：[Apple MLX](https://github.com/ml-explore/mlx) · [mlx-rs](https://github.com/oxideai/mlx-rs)
+- 社区同类灵感参考：[srbryers/sinter](https://github.com/srbryers/sinter) · [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) · [oMLX](https://omlx.ai) · [panbanda/higgs](https://github.com/panbanda/higgs) · [Pushkinist/rMLX](https://github.com/Pushkinist/rMLX) · [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve)
 
 ## License
 
