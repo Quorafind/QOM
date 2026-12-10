@@ -473,6 +473,17 @@ impl QwenApp {
                                 st.gen_tokens,
                                 extra
                             ));
+                            if st.finish == "length" {
+                                let note = if last.content.trim().is_empty() {
+                                    format!("[思考未结束就达到输出上限（{} tokens），没有生成正文]", st.gen_tokens)
+                                } else {
+                                    format!("[已达到输出上限（{} tokens），回答被截断]", st.gen_tokens)
+                                };
+                                if !last.content.is_empty() {
+                                    last.content.push_str("\n\n");
+                                }
+                                last.content.push_str(&note);
+                            }
                             finished = true;
                         }
                         Piece::Error(e) => {
@@ -486,6 +497,19 @@ impl QwenApp {
                 self.chat_rx = None;
                 self.chat_generating = false;
             }
+        }
+    }
+
+    /// Stops the Playground reply: dropping the receiver makes the engine's next send fail, which
+    /// ends the job (`Flow::Stop`) and frees the engine for queued requests.
+    fn stop_chat(&mut self) {
+        self.chat_rx = None;
+        self.chat_generating = false;
+        if let Some(last) = self.chat_history.last_mut().filter(|m| m.role == "assistant") {
+            if !last.content.is_empty() {
+                last.content.push_str("\n\n");
+            }
+            last.content.push_str("[已手动停止]");
         }
     }
 
@@ -517,7 +541,8 @@ impl QwenApp {
                 image_tokens: Vec::new(),
             })
             .collect();
-        match srv.submit_local_chat(&msgs, self.chat_effort, Some(4096)) {
+        // `None`: the configured max_tokens (default 32768), the same limit API requests get.
+        match srv.submit_local_chat(&msgs, self.chat_effort, None) {
             Ok(rx) => {
                 self.chat_history.push(ChatEntry {
                     role: "assistant",
@@ -663,23 +688,18 @@ impl App for QwenApp {
                 ui.sidebar_item(&mut self.page, Page::Settings, "模型与配置").icon(IconName::Settings);
 
                 ui.spacer();
-                ui.separator();
 
-                // Quick footer metrics
-                ui.column().gap(4).pt(6).children(|ui| {
-                    ui.row().items_center().children(|ui| {
-                        ui.text("CPU UI 渲染").text_sm().text_color(theme.muted_foreground);
-                        ui.spacer();
-                        ui.text("0 GPU 占用").text_sm().text_color(theme.success);
-                    });
-                    if snap.wired_gb > 0.0 {
+                // Footer: wired (locked) memory once the model is loaded
+                if snap.wired_gb > 0.0 {
+                    ui.separator();
+                    ui.column().gap(4).pt(6).children(|ui| {
                         ui.row().items_center().children(|ui| {
                             ui.text("已锁定内存").text_sm().text_color(theme.muted_foreground);
                             ui.spacer();
                             ui.text(format!("{:.1} GB", snap.wired_gb)).text_sm();
                         });
-                    }
-                });
+                    });
+                }
             });
 
             ui.vertical_separator();
@@ -1114,14 +1134,20 @@ impl QwenApp {
                 .w_fill()
                 .disabled(self.chat_generating || snap.phase != ServerPhase::Running);
             let submitted = resp.submitted();
-            let clicked = ui
-                .button(if self.chat_generating { "生成中…" } else { "发送" })
-                .primary()
-                .icon(IconName::Send)
-                .disabled(self.chat_generating || snap.phase != ServerPhase::Running)
-                .clicked();
-            if submitted || clicked {
-                self.send_chat();
+            if self.chat_generating {
+                if ui.button("停止").outline().icon(IconName::Stop).clicked() {
+                    self.stop_chat();
+                }
+            } else {
+                let clicked = ui
+                    .button("发送")
+                    .primary()
+                    .icon(IconName::Send)
+                    .disabled(snap.phase != ServerPhase::Running)
+                    .clicked();
+                if submitted || clicked {
+                    self.send_chat();
+                }
             }
         });
     }
