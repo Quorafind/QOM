@@ -28,23 +28,23 @@
 
 ---
 
-## 与常见方案的指标对比
+## 与社区方案的指标与优劣对比
 
-测试环境：Apple Silicon 32 GB 统一内存，模型为 `Qwen4-35B-A3B-IQ3_XXS`（约 14.5 GB）。其余方案数据为同档 32 GB 机型上的常见实测区间，供参考。
+> 注：单流解码速度主要受芯片内存带宽限制（基础版 M6 ~150 GB/s、M2 Pro 200 GB/s、M4 Max 546 GB/s、M3 Ultra 800 GB/s），对比时需结合对应测试硬件和权重格式一起看。
 
-| 维度 | QOM | `llama.cpp` | 常见 Python / MLX 服务端 |
-|---|---|---|---|
-| 常规生成速度 | 66 – 85 tok/s | 45 – 65 tok/s | 40 – 55 tok/s |
-| 代码改写 / 重构速度 | 121 – 144 tok/s（无损） | 50 – 75 tok/s | 40 – 55 tok/s |
-| 首字填充（Prefill） | 1,215 – 1,232 tok/s | 900 – 1,200 tok/s | 700 – 1,000 tok/s |
-| 冷启动加载时间 | 约 6.5 秒（含 CPU 视觉 1.25 秒） | 约 8 – 15 秒 | 约 10 – 20 秒 |
-| 32 GB 机型内存占用 | 约 16.7 GB 锁定（词典在磁盘，KV 压缩） | 需手动配置词典卸载与 KV 量化 | 4-bit 常见需 20+ GB |
-| 协议支持 | OpenAI Chat / Anthropic / Responses | 以 OpenAI 为主 | 多数仅 OpenAI |
-| 多 Agent 缓存 | 内存多槽 + 磁盘恢复（约 63 ms） | 纯内存单/多槽 | 多数为单会话前缀缓存 |
-| 截图输入 | 自动挂载纯 CPU 视觉（约 0.4s，0 显存） | 需手动配置 `--mmproj` 与卸载参数 | 多数不支持 GGUF 视觉或占用显存 |
-| 使用方式 | 桌面应用选目录启动，同时保留 CLI | 命令行启动 | 命令行 + Python 环境 |
+| 方案 | 测试硬件与权重 | 公开 / 实测速度（Decode） | 协议与形态 | 主要优势 | 局限 / 不足 |
+|---|---|---|---|---|---|
+| **QOM（本项目）** | M6 基础版 32 GB<br>Qwen4-35B `IQ3_XXS` | 48.1–48.9（关投机）<br>66–85（常规混合加速）<br>121–144（代码改写/JSON） | 原生 `.app` + CLI<br>OpenAI / Anthropic / Responses | 32 GB 机型内存占用低（约 16.7 GB 锁定）；三合一接口原生同开；支持内存+磁盘多 Agent 缓存、纯 CPU 识图（0 显存）和严格 JSON 约束 | 仅专注 Qwen4-35B-A3B，不是通用多模型引擎；暂未引入持久 Metal 循环和 DFlash2，高带宽 Max/Ultra 机型极限并发吞吐不及 `sinter` |
+| **`llama.cpp`** | M4 Pro / Max 等<br>GGUF（UD-IQ4_XS / Q4 等） | 60–120+（配 MTP，视芯片带宽） | CLI + Web UI<br>以 OpenAI 为主 | 模型生态最全、工程成熟度高、支持 Q4_0 KV / 128K–256K 超长上下文和跨平台部署 | 需要手动配置词典卸载、锁内存、`mmproj` 与 KV 参数；Anthropic / Responses 协议支持不如专用网关完整 |
+| **`srbryers/sinter`** | M3 Ultra 96 GB (800 GB/s)<br>Qwen4-35B `4-bit` | ~96.8（无投机）<br>162（均值）/ 216（JSON）<br>362（代码编辑，DFlash2） | Rust 引擎 / 服务端 | Metal 4 持久内核 + DFlash2 块扩散投机，高带宽 Ultra/Max 机型与 8 路并发（186 tok/s）吞吐领先 | 更偏大内存高带宽机型（4-bit 权重占用更大），无三合一桌面工具和磁盘分层缓存 |
+| **`chenwainuo/qwen4_fast`** | M2 Pro 16 GB (200 GB/s)<br>Qwen4-35B `IQ3_XXS` | 56.6（HumanEval，DFlash2 + SamLookup） | C++17 CLI / 服务端（Metal & CUDA） | 跨 Apple Silicon 与 NVIDIA GPU（3090 达 482–560 tok/s，5090 峰值 1,679 tok/s），16 GB 机型也可运行 | 偏命令行与极客调优形态，无桌面界面和三合一多 Agent 网关 |
+| **`oMLX`** | M4 Pro 24 GB<br>MLX 权重（如 Qwen 27B 级） | ~15.8（贴近原生 `mlx_lm`） | macOS 菜单栏 / 服务端<br>OpenAI + Anthropic | SSD KV 缓存成熟，长上下文复用首字延迟（TTFT）下降明显，支持常见 MLX 模型 | 底层走通用 MLX 路径，跑 Qwen4-35B 缺少专用融合内核，单流解码速度较慢 |
+| **`panbanda/higgs`** | Apple Silicon Max / Ultra<br>Qwen3.6-35B `4-bit` MLX | 109（单路）<br>326（8 路连续批处理） | Rust + MLX CLI / 路由仪表盘 | 多路连续批处理吞吐高，自带模型路由与监控面板，支持通用 MLX 模型 | 不支持直读 GGUF（如 IQ3_XXS）和 Qwen4 词典硬盘卸载，无桌面 `.app` 和 CPU 识图 |
+| **`ddalcu/mlx-serve`** | Apple Silicon 多机型<br>4-bit MLX / GGUF | 比同权重 LM Studio +26%<br>M4/M5 Max+Ultra 开投机 200–450+ | Zig + MLX / llama.cpp 服务端 | 通用多后端加速，启动轻快，在高带宽 Max/Ultra 机型上配合投机解码速度高 | 命令行服务端形态，未针对 Qwen4 32 GB 机型做三合一桌面端与磁盘多 Agent 分层缓存 |
+| **`Pushkinist/rMLX`** | Apple Silicon<br>通用 MLX 模型 | 23.8 – 25.6（Prefill ~725） | Rust + MLX 单二进制服务端<br>OpenAI + Anthropic | 纯 Rust 单文件部署简单，脱离 Python 环境 | 仅支持通用 MLX 权重，无 GGUF 直读、无 Qwen4 专属融合内核与桌面界面 |
+| **原版 `mlx_lm`** | M3 Ultra 96 GB (800 GB/s)<br>Qwen4-35B | ~31.2 | Python CLI / 简单服务 | 官方参考实现，上手改动模型代码方便，支持全系列 MLX 模型 | 跑 Qwen4-35B 时 Python 调度与零散 kernel 开销较大，即使在 M3 Ultra 上单流吞吐也偏低 |
 
-### 本机实测指标
+### 本机实测指标（M6 基础版 32 GB，IQ3_XXS）
 
 | 项目 | 实测值 |
 |---|---|
@@ -52,9 +52,11 @@
 | 关闭投机基线 | 48.1 – 48.9 tok/s |
 | 日常对话 / 推理（混合加速） | 66 – 85 tok/s |
 | 代码改写 / 重构 / JSON（混合加速） | 121.4 – 144.2 tok/s |
+| 锁定内存占用 | 约 16.7 GB（主权重 14.5 GB + 预留，词典留在 SSD） |
+| 冷启动加载时间 | 约 6.5 秒（含纯 CPU 视觉 1.25 秒） |
 | 磁盘缓存恢复耗时 | 约 62.9 ms |
 | 截图识别（512×192 PNG，纯 CPU 编图） | 编图 0.40s，端到端 0.88 – 0.96s，0 GPU 显存 |
-| 工具调用与 JSON 约束 | 并行工具调用、指定工具名、`json_object` 均通过验证 |
+| 工具调用与 JSON 约束 | 并行工具调用、OpenAI/Anthropic 指定工具名、`json_object` 均通过验证 |
 
 ---
 
