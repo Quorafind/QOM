@@ -1,0 +1,157 @@
+# QOM (Qwen 4 on MAC) — Apple Silicon 原生 Rust + MLX 推理与桌面网关
+
+一个**纯 Rust** 实现的 Qwen4-35B-A3B（GSQ-RCO `IQ3_XXS` GGUF）Apple Silicon 高性能推理引擎，结合原生 CPU 渲染界面框架 [**cpui**](https://cpui.io)（零 GPU 显存/算力抢占）与**三合一本地 API 网关**：
+
+- **打开即选、零配置启动**：双击打开 `QOM.app`，直接通过原生文件选择器选中任意本地模型目录或 `.gguf` 文件（也支持直接拖进窗口），自动记住最近使用记录，无需手动挪动模型目录或敲命令行。
+- **三大协议原生同开**（同一端口 `http://127.0.0.1:8080`，完整支持 Streaming SSE、Thinking/Reasoning 与原生 Tool Calling）：
+  - **OpenAI Chat Completions**：`POST /v1/chat/completions`、`POST /v1/completions`、`GET /v1/models`（兼容 OpenAI SDK、Cursor、OpenCode）
+  - **Anthropic Messages**：`POST /v1/messages`、`POST /v1/messages/count_tokens`（原生兼容 **Claude Code**、Anthropic SDK）
+  - **OpenAI Responses**：`POST /v1/responses`（支持 `previous_response_id` 会话状态，兼容 **Codex CLI**、Responses SDK）
+- **零 GPU 占用的原生桌面 UI（cpui）**：CPU 软渲染界面，不与 MLX / Metal 争抢 GPU 队列与显存带宽；内置实时吞吐/MTP 接受率监控、一键复制地址与配置片段、内置流式对话测试、实时请求日志、拖拽切换模型。
+- **融合无损加速引擎（SamLookup + 原生 MTP + LRU 多会话缓存）**：
+  - **SamLookup 后缀自动机**：O(1) 实时匹配对话与代码上下文，在代码改写、重构、JSON 场景单步爆发验证 4–12 个 token（零额外权重、100% 无损）；未命中时无缝回退至**原生 MTP 投机解码**（并采用延迟批量 MTP 同步，SAM 爆发期间零 MTP 开销）。
+  - **多会话 LRU 前缀缓存池（1–4 槽）**：Claude Code、Codex CLI 与内置对话测试交替请求互不清空 KV/GDN 状态。
+- **极致调优的 MLX + Metal 4 内核**：
+  - 全链路手写融合量化 GEMV / GEMM / MoE 专家内核（原生直读 IQ1_M…Q8_0 / BF16 / F32 GGUF，无需转换）；
+  - 单次 kernel 启动的 Gated DeltaNet 递推、融合 QSA / RMSNorm / RoPE / SiLU-Mul、零分配 `FastKernel` 派发。
+
+---
+
+## 即开即用（macOS `.app`）
+
+### 1. 打包桌面应用
+
+```bash
+./scripts/build-app.sh
+```
+
+打包完成后会生成 `dist/QOM.app`（已自动 ad-hoc 签名）。
+
+### 2. 双击打开并选择模型
+
+1. 双击 `dist/QOM.app`（或运行 `open "dist/QOM.app"`）。
+2. 在主界面点击 **「选择模型目录…」** 或 **「选择 `.gguf` 文件…」**（也可以直接将模型文件夹 / `.gguf` 文件拖入窗口）。
+3. 选中模型后立即加载并同时启动三大 API（默认 `http://127.0.0.1:8080`），应用会自动记住你用过的模型与端口/MTP 配置（保存于 `~/Library/Application Support/Qwen4 MLX/prefs.json`），下次可一键加载或随时切换。
+
+---
+
+## 三合一 API 快速接入
+
+默认监听 `http://127.0.0.1:8080`（默认模型 ID：`qwen4-35b-a3b`，兼容任意自定义模型名转发）。
+
+### 1. OpenAI Chat Completions（`/v1/chat/completions`）
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "用一句话介绍你自己"}],
+    "stream": true,
+    "reasoning_effort": "low"
+  }'
+```
+
+- 思考过程通过 `reasoning_content` 返回；支持 `tools` / `tool_calls`、前缀状态复用及完整采样参数（`temperature`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`seed`、`max_tokens`、`reasoning_effort`、`enable_thinking`）。
+
+### 2. Anthropic Messages（`/v1/messages`，直连 Claude Code）
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude
+```
+
+或直接请求：
+
+```bash
+curl http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "max_tokens": 512,
+    "thinking": {"type": "enabled", "budget_tokens": 2048},
+    "messages": [{"role": "user", "content": "解释下 Gated DeltaNet"}],
+    "stream": true
+  }'
+```
+
+- 完整输出 Anthropic SSE 事件流（`message_start`、`content_block_start/delta/stop` 覆盖 `thinking` / `text` / `tool_use`、`message_delta`、`message_stop`），并支持 `POST /v1/messages/count_tokens` 与 `cache_read_input_tokens`。
+
+### 3. OpenAI Responses（`/v1/responses`，兼容 Codex CLI）
+
+```bash
+curl http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "input": "写一个 Rust 的二分查找函数",
+    "reasoning": {"effort": "low"},
+    "stream": true
+  }'
+```
+
+- 支持 `previous_response_id` 多轮续接、`tools` / `function_call` / `function_call_output` 及完整 Responses SSE 事件流（`response.created`、`response.output_text.delta`、`response.reasoning_summary_text.delta`、`response.function_call_arguments.delta`、`response.completed`）。
+
+### 4. 原生 Tool Calling
+
+自动按 Qwen4 原生模板（`<tool_call>` / `<function=...>` / `<parameter=...>` 与 `<tool_response>`）编码与流式拦截解析，同时兼容 JSON 回退格式，在 OpenAI Chat、Anthropic Messages 与 OpenAI Responses 三个接口下统一可用。
+
+---
+
+## 实测性能（Apple M6，32 GB 统一内存）
+
+权重模型为 `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`（~14.5 GB 锁定在 wired 内存 + SSD mmap PLE N-gram 表）：
+
+| 场景 | 吞吐速度 |
+|---|---|
+| Prefill（首字填充） | **1,215 – 1,232 tok/s** |
+| Decode（关闭投机，基线） | **48.1 – 48.9 tok/s**（1.00 tok/step） |
+| Decode（原生 MTP `--draft 1 / 2 / 3`） | **71.0 – 85.1 tok/s**（代码/数学/推理） |
+| Decode（**`SAM + MTP` 混合加速**，`sam=8, draft=1`） | 常规代码/问答 **66 – 72 tok/s**；代码改写/重构 **121.4 tok/s**（5.83 tok/step） |
+| Decode（**`SAM + MTP` 混合加速**，`sam=12, draft=2`） | 代码改写/重构 **144.2 tok/s**（8.24 tok/step，较基线 **2.95×**） |
+| 模型加载 | 5 – 8 秒 |
+
+- **MTP 无损验证**：草稿全部由主干并行验证，不匹配即时回滚 KV Cache、DeltaNet 与卷积状态，输出分布与不开 MTP 完全一致。
+- **质量与稳定性**：`quant_selftest` 18 种量化格式 0 误差通过；`qwen4 selftest`（内核、分块、回滚、困惑度、MTP 无损）100% 通过。
+
+---
+
+## 命令行用法（保留全部 CLI 能力）
+
+```bash
+./run.sh                    # 首次自动检查环境/下载模型/编译，并打开 cpui 桌面应用
+./run.sh serve              # 仅启动命令行版三合一 API 服务（http://127.0.0.1:8080）
+./run.sh chat               # 终端交互对话
+./run.sh run "你好"          # 单次生成
+./run.sh bench              # 性能压测（prefill / decode）
+./run.sh selftest           # 正确性自检（内核、分块、回滚、困惑度、MTP 无损）
+./run.sh --draft 2 serve    # 指定 MTP 草稿步数（0 关闭 / 1 默认 / 2-3 代码数学更快）
+./run.sh --effort off chat  # 指定思考强度（xhigh / high / low / off）
+```
+
+运行要求：
+- Apple Silicon Mac，macOS 14+，建议 32 GB 及以上内存；
+- 编译需要 Xcode（含 Metal 编译器）、`cmake` 与 Rust 工具链；
+- 磁盘预留约 40 GB（用于模型权重与 Q8_0 N-gram 表；默认下载目录 `~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF`，可通过 `HF_BASE=https://hf-mirror.com` 走镜像）。
+
+---
+
+## 代码结构
+
+| 路径 | 说明 |
+|---|---|
+| `src/gui.rs` | 基于 `cpui` 的原生 CPU 渲染桌面应用（零 GPU 占用、实时监控、对话测试、日志与拖拽切模） |
+| `src/discover.rs` | 本地模型解析、最近模型与偏好持久化（`prefs.json`）及 CLI 路径回退 |
+| `src/server.rs` | 三合一 Axum HTTP 网关（OpenAI Chat + Anthropic Messages + OpenAI Responses + SSE + Tool Calling） |
+| `src/tokenizer.rs` | Qwen4 分段编码与原生 `<tool_call>` / `<tool_response>` 编码解析 |
+| `src/sam.rs` | 在线后缀自动机（`SamLookup`），O(1) 上下文最长后缀检索爆发草稿 |
+| `src/engine.rs` | Prefill / Decode / `SamLookup + MTP` 混合无损投机解码与前缀状态复用 |
+| `src/model/` | `qwen4exp` 完整前向（4 路 Hyper-Connection、GDN、QSA 稀疏注意力、256-top8 MoE、PLE、MTP 与回滚） |
+| `src/kernels/` | 融合量化 GEMV/GEMM/MoE、GDN 递推及自定义 Metal 4 内核 |
+| `src/gguf.rs`, `src/quant/` | mmap GGUF v3 解析与 18 种 ggml 量化格式 CPU 参考实现 |
+| `scripts/build-app.sh` | 一键打包并签名 `dist/QOM.app` |
+| `scripts/download.sh` | 模型与 PLE N-gram 表断点续传下载脚本 |
+
+## License
+
+[MIT](./LICENSE)

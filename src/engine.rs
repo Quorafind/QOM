@@ -1,0 +1,621 @@
+//! Generation: chunked prefill with multi-slot prefix reuse, plain decode, and lossless hybrid
+//! speculative decoding combining `SamLookup` (Suffix Automaton burst drafting) + native MTP head.
+
+use std::time::Instant;
+
+use anyhow::{Result, anyhow};
+use mlx_rs::{Array, Dtype, ops};
+
+use crate::model::cache::{MtpCache, Snapshot};
+use crate::model::{Cache, Logits, Model};
+use crate::mx::{self, concat, slice};
+use crate::sam::SamLookup;
+use crate::sampler::{Sampler, SamplingParams};
+use crate::tokenizer::Tok;
+
+/// Speculative decoding strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecMode {
+    /// Disable speculative decoding (1 token / step baseline).
+    Off,
+    /// Native Qwen4 MTP draft head only.
+    Mtp,
+    /// Zero-weight Suffix Automaton (`SamLookup`) burst drafting only.
+    Sam,
+    /// Hybrid `SamLookup` + native MTP fallback (best overall throughput, 100% lossless).
+    Hybrid,
+}
+
+impl SpecMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Ok(Self::Off),
+            "mtp" => Ok(Self::Mtp),
+            "sam" | "samlookup" => Ok(Self::Sam),
+            "hybrid" | "auto" | "both" | "sam+mtp" => Ok(Self::Hybrid),
+            _ => Err(anyhow!("unknown spec mode {s:?} (off, mtp, sam, hybrid)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mtp => "mtp",
+            Self::Sam => "sam",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Mtp => "原生 MTP",
+            Self::Sam => "SamLookup",
+            Self::Hybrid => "SAM + MTP 混合",
+        }
+    }
+
+    pub fn uses_mtp(self) -> bool {
+        matches!(self, Self::Mtp | Self::Hybrid)
+    }
+
+    pub fn uses_sam(self) -> bool {
+        matches!(self, Self::Sam | Self::Hybrid)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineOpts {
+    pub prefill_chunk: usize,
+    /// MTP draft tokens per step (0 disables MTP head even in Mtp/Hybrid mode)
+    pub draft: usize,
+    /// Speculative decoding mode (Hybrid = SamLookup burst + MTP fallback)
+    pub spec_mode: SpecMode,
+    /// Max draft tokens proposed per SamLookup hit (e.g. 8)
+    pub sam_draft: usize,
+    /// Minimum suffix match length before triggering a SamLookup burst (e.g. 3)
+    pub sam_min_match: usize,
+}
+
+impl Default for EngineOpts {
+    fn default() -> Self {
+        Self {
+            prefill_chunk: 512,
+            draft: 1,
+            spec_mode: SpecMode::Hybrid,
+            sam_draft: 8,
+            sam_min_match: 4,
+        }
+    }
+}
+
+pub struct Engine {
+    pub model: Model,
+    pub tok: Tok,
+    pub tok_path: std::path::PathBuf,
+    pub opts: EngineOpts,
+}
+
+pub struct Session {
+    pub cache: Cache,
+    pub mtp: Option<MtpCache>,
+    /// trunk residual of the last processed position, [1, hc*D] (the MTP head's next h)
+    last_h: Option<Array>,
+    /// state at the end of the last prompt: a follow-up turn resumes from it even when the
+    /// re-encoded reply differs from the tokens that were generated
+    snap: Option<(Snapshot, Option<Array>)>,
+}
+
+impl Session {
+    /// Returns the number of tokens from `prompt` that this session can reuse without recomputation.
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        let cached = self.cache.tokens.len();
+        if cached > 0 && cached < prompt.len() && prompt[..cached] == self.cache.tokens[..] {
+            return cached;
+        }
+        if let Some((snap, _)) = &self.snap {
+            let p = snap.pos;
+            if p > 0 && p < prompt.len() && p <= cached && prompt[..p] == self.cache.tokens[..p] {
+                return p;
+            }
+        }
+        0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GenParams {
+    pub max_tokens: usize,
+    pub sampling: SamplingParams,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub gen_tokens: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub sam_drafted: usize,
+    pub sam_accepted: usize,
+    pub mtp_drafted: usize,
+    pub mtp_accepted: usize,
+    pub decode_steps: usize,
+    pub finish: &'static str,
+}
+
+impl GenStats {
+    pub fn prefill_tps(&self) -> f64 {
+        (self.prompt_tokens - self.cached_tokens) as f64 / self.prefill_s.max(1e-9)
+    }
+    pub fn decode_tps(&self) -> f64 {
+        self.gen_tokens.saturating_sub(1) as f64 / self.decode_s.max(1e-9)
+    }
+    pub fn tokens_per_step(&self) -> f64 {
+        if self.decode_steps == 0 {
+            1.0
+        } else {
+            self.gen_tokens.saturating_sub(1) as f64 / self.decode_steps as f64
+        }
+    }
+}
+
+/// What the token callback wants next.
+#[derive(PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
+fn eval_all(xs: &[&Array]) -> Result<()> {
+    mlx_rs::transforms::eval(xs.iter().copied())?;
+    Ok(())
+}
+
+fn logits_row(logits: &Array, row: i32) -> Result<Vec<f32>> {
+    mx::to_vec_f32(&slice(logits, 0, row, row + 1)?)
+}
+
+impl Engine {
+    pub fn new_session(&self) -> Result<Session> {
+        let want_mtp = self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
+        self.new_session_with(want_mtp)
+    }
+
+    /// A session that decodes with MTP speculation when `speculative` (and the model has MTP).
+    pub fn new_session_with(&self, speculative: bool) -> Result<Session> {
+        let cfg = &self.model.cfg;
+        Ok(Session {
+            cache: Cache::new(cfg)?,
+            mtp: if self.model.mtp.is_some() && speculative { Some(MtpCache::new(cfg)?) } else { None },
+            last_h: None,
+            snap: None,
+        })
+    }
+
+    fn eval_session(&self, s: &Session, extra: &[&Array]) -> Result<()> {
+        let mut v: Vec<&Array> = s.cache.arrays();
+        if let Some(m) = &s.mtp {
+            v.extend(m.attn.arrays());
+        }
+        if let Some(h) = &s.last_h {
+            v.push(h);
+        }
+        v.extend_from_slice(extra);
+        eval_all(&v)
+    }
+
+    /// Feeds `tokens` to the trunk (and the MTP head's cache), returning the logits of the last one.
+    fn feed(&self, s: &mut Session, tokens: &[u32], want_logits: bool) -> Result<Option<Array>> {
+        let m = &self.model;
+        let chunk = self.opts.prefill_chunk.max(1);
+        let mut last = None;
+        let n_chunks = tokens.len().div_ceil(chunk);
+        for (ci, c) in tokens.chunks(chunk).enumerate() {
+            let is_last = ci + 1 == n_chunks;
+            let want = if is_last && want_logits { Logits::Last } else { Logits::None };
+            let (out, _) = m.forward(&mut s.cache, c, want, false)?;
+            let t = c.len() as i32;
+            if let Some(mtp) = s.mtp.as_mut() {
+                // pair each token with the trunk h of the position before it
+                let prev = match &s.last_h {
+                    Some(h) => h.clone(),
+                    None => ops::zeros_dtype(&[1, (m.cfg.hc_dim()) as i32], Dtype::Float32)?,
+                };
+                let h_prev = if t > 1 { concat(&[&prev, &slice(&out.h, 0, 0, t - 1)?], 0)? } else { prev };
+                let _ = m.mtp_forward(mtp, c, &h_prev, Logits::None)?;
+            }
+            s.last_h = Some(slice(&out.h, 0, t - 1, t)?);
+            match &out.logits {
+                Some(l) => self.eval_session(s, &[l])?,
+                None => self.eval_session(s, &[])?,
+            }
+            last = out.logits;
+        }
+        Ok(last)
+    }
+
+    /// Positions the session at the longest reusable prefix of `prompt`; returns its length.
+    fn reuse_prefix(&self, s: &mut Session, prompt: &[u32]) -> Result<usize> {
+        let cached = s.cache.tokens.len();
+        if cached > 0 && cached < prompt.len() && prompt[..cached] == s.cache.tokens[..] {
+            return Ok(cached);
+        }
+        if let Some((snap, h)) = &s.snap {
+            let p = snap.pos;
+            if p > 0 && p < prompt.len() && p <= cached && prompt[..p] == s.cache.tokens[..p] {
+                s.cache.restore(snap);
+                if let Some(m) = s.mtp.as_mut() {
+                    m.truncate(p, self.model.cfg.kpool);
+                }
+                s.last_h = h.clone();
+                return Ok(p);
+            }
+        }
+        if cached > 0 {
+            *s = self.new_session_with(s.mtp.is_some())?;
+        }
+        Ok(0)
+    }
+
+    /// Generates a completion of `prompt`, calling `on_token` for every new token.
+    /// Reuses the session's state when its tokens are a prefix of `prompt`.
+    pub fn generate(
+        &self,
+        s: &mut Session,
+        prompt: &[u32],
+        params: &GenParams,
+        mut on_token: impl FnMut(u32) -> Flow,
+    ) -> Result<GenStats> {
+        let mut st = GenStats { prompt_tokens: prompt.len(), ..Default::default() };
+        st.cached_tokens = self.reuse_prefix(s, prompt)?;
+
+        let t0 = Instant::now();
+        let logits = self.feed(s, &prompt[st.cached_tokens..], true)?.expect("logits");
+        s.snap = Some((s.cache.snapshot(), s.last_h.clone()));
+        let mut sampler = Sampler::new(params.sampling.clone());
+        let mut seen: Vec<u32> = Vec::new();
+        let row = logits_row(&logits, 0)?;
+        let mut x = sampler.sample(&row, &seen);
+        st.prefill_s = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        st.finish = "length";
+        let mut emit = |t: u32, st: &mut GenStats, seen: &mut Vec<u32>| -> bool {
+            st.gen_tokens += 1;
+            seen.push(t);
+            if self.tok.is_stop(t) {
+                st.finish = "stop";
+                return false;
+            }
+            if on_token(t) == Flow::Stop {
+                st.finish = "stop";
+                return false;
+            }
+            st.gen_tokens < params.max_tokens
+        };
+        if !emit(x, &mut st, &mut seen) {
+            st.decode_s = t1.elapsed().as_secs_f64();
+            return Ok(st);
+        }
+
+        let use_sam = self.opts.spec_mode.uses_sam() && self.opts.sam_draft > 0;
+        let use_mtp = s.mtp.is_some() && self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
+
+        if use_sam || use_mtp {
+            let sam = if use_sam {
+                let mut sm = SamLookup::from_tokens(prompt);
+                sm.push_and_advance(x);
+                Some(sm)
+            } else {
+                None
+            };
+            self.decode_speculative(s, &mut st, &mut sampler, &mut seen, x, sam, use_mtp, &mut emit)?;
+        } else if sampler.is_greedy() && sampler.p.presence_penalty == 0.0 {
+            loop {
+                st.decode_steps += 1;
+                let (out, _) = self.model.forward(&mut s.cache, &[x], Logits::Last, false)?;
+                let l = out.logits.unwrap();
+                let tok_gpu = ops::indexing::argmax_axis(&l, -1, false)?;
+                s.last_h = Some(out.h);
+                self.eval_session(s, &[&tok_gpu])?;
+                x = mx::to_vec_i32(&tok_gpu)?[0] as u32;
+                if !emit(x, &mut st, &mut seen) {
+                    break;
+                }
+            }
+        } else {
+            loop {
+                st.decode_steps += 1;
+                let (out, _) = self.model.forward(&mut s.cache, &[x], Logits::Last, false)?;
+                let l = out.logits.unwrap();
+                s.last_h = Some(out.h);
+                self.eval_session(s, &[&l])?;
+                x = sampler.sample(&logits_row(&l, 0)?, &seen);
+                if !emit(x, &mut st, &mut seen) {
+                    break;
+                }
+            }
+        }
+        st.decode_s = t1.elapsed().as_secs_f64();
+        Ok(st)
+    }
+
+    /// Unified lossless speculative decoder supporting:
+    /// - `SamLookup` (Suffix Automaton burst drafting, 0 GPU draft cost)
+    /// - Native MTP head (single-call fused catchup + prefetch)
+    /// - `Hybrid` (`SamLookup` first with lazy batched MTP sync, seamless MTP fallback on SAM miss)
+    #[allow(clippy::too_many_arguments)]
+    fn decode_speculative(
+        &self,
+        s: &mut Session,
+        st: &mut GenStats,
+        sampler: &mut Sampler,
+        seen: &mut Vec<u32>,
+        mut x: u32,
+        mut sam: Option<SamLookup>,
+        use_mtp: bool,
+        emit: &mut impl FnMut(u32, &mut GenStats, &mut Vec<u32>) -> bool,
+    ) -> Result<()> {
+        let m = &self.model;
+        let k_mtp = self.opts.draft.max(1);
+        let sam_draft = self.opts.sam_draft;
+        let sam_min = self.opts.sam_min_match.max(1);
+        let pure_greedy = sampler.is_greedy() && sampler.p.presence_penalty == 0.0;
+        let v = m.cfg.n_vocab;
+
+        // Prefetched 1st MTP draft token & its MTP hidden state (when MTP already processed `x`).
+        let mut prefetched: Option<(u32, Array)> = None;
+        // Deferred `(tokens, h_prev)` batches skipped during consecutive SAM bursts so MTP runs
+        // ZERO times during SAM bursts and catches up in ONE batched pass on miss / finish.
+        let mut pending_mtp_toks: Vec<u32> = Vec::new();
+        let mut pending_mtp_h: Vec<Array> = Vec::new();
+        // Adaptive SAM cooldown: after a 0-accept SAM miss, skip short incidental matches briefly
+        // so novel prose stays at full MTP speed without false-positive batched passes.
+        let mut sam_cooldown: usize = 0;
+
+        let pick_sam = |sm: &SamLookup, cooldown: usize| -> Option<Vec<u32>> {
+            let eff_min = if cooldown > 0 { sam_min + 2 } else { sam_min };
+            let (mlen, mut d) = sm.draft(eff_min, sam_draft)?;
+            // Scale burst length gently on borderline matches (`mlen == sam_min`) to minimize
+            // wasted work on coincidental 4-token collisions while keeping full bursts on >= 5.
+            let cap = if mlen <= sam_min { sam_draft.min(4) } else { sam_draft };
+            d.truncate(cap);
+            if d.is_empty() { None } else { Some(d) }
+        };
+
+        let flush_pending_mtp = |s: &mut Session,
+                                 ptoks: &mut Vec<u32>,
+                                 ph: &mut Vec<Array>,
+                                 extra_tok: Option<(u32, Array)>,
+                                 want: Logits|
+         -> Result<Option<(Option<Array>, Array)>> {
+            if let Some((t, h)) = extra_tok {
+                ptoks.push(t);
+                ph.push(h);
+            }
+            if ptoks.is_empty() {
+                return Ok(None);
+            }
+            let mtp = s.mtp.as_mut().unwrap();
+            let refs: Vec<&Array> = ph.iter().collect();
+            let h_all = if refs.len() == 1 { refs[0].clone() } else { concat(&refs, 0)? };
+            let res = m.mtp_forward(mtp, ptoks, &h_all, want)?;
+            ptoks.clear();
+            ph.clear();
+            Ok(Some(res))
+        };
+
+        loop {
+            st.decode_steps += 1;
+            let p = s.cache.pos;
+
+            // 1. Check SamLookup first (< 5 µs on CPU).
+            let sam_hit = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown));
+
+            let (drafts, used_sam) = if let Some(d) = sam_hit {
+                (d, true)
+            } else if use_mtp {
+                let mut d_vec = Vec::with_capacity(k_mtp);
+                let (mut td, mut h, start_i) = if let Some((d0, h0)) = prefetched.take() {
+                    debug_assert!(pending_mtp_toks.is_empty());
+                    debug_assert_eq!(s.mtp.as_ref().unwrap().pos, p + 1);
+                    d_vec.push(d0);
+                    (d0, h0, 1)
+                } else {
+                    // Flush any deferred SAM-burst tokens + `x` in ONE batched MTP pass!
+                    let (lg, h_mtp) = flush_pending_mtp(
+                        s,
+                        &mut pending_mtp_toks,
+                        &mut pending_mtp_h,
+                        Some((x, s.last_h.clone().unwrap())),
+                        Logits::Last,
+                    )?
+                    .expect("extra_tok guarantees non-empty");
+                    let d0_gpu = ops::indexing::argmax_axis(lg.as_ref().unwrap(), -1, false)?;
+                    let rows = h_mtp.shape()[0];
+                    let h0 = slice(&h_mtp, 0, rows - 1, rows)?;
+                    eval_all(&[&d0_gpu, &h0])?;
+                    let d0 = mx::to_vec_i32(&d0_gpu)?[0] as u32;
+                    d_vec.push(d0);
+                    (d0, h0, 1)
+                };
+                let mtp = s.mtp.as_mut().unwrap();
+                for _ in start_i..k_mtp {
+                    let (lg, h2) = m.mtp_forward(mtp, &[td], &h, Logits::Last)?;
+                    let d = ops::indexing::argmax_axis(lg.as_ref().unwrap(), -1, false)?;
+                    d.eval()?;
+                    td = mx::to_vec_i32(&d)?[0] as u32;
+                    d_vec.push(td);
+                    h = h2;
+                }
+                (d_vec, false)
+            } else {
+                // Sam-only mode and SAM missed: run a fast 1-token trunk step (zero draft overhead).
+                let (out, _) = m.forward(&mut s.cache, &[x], Logits::Last, false)?;
+                let l = out.logits.unwrap();
+                s.last_h = Some(out.h);
+                let next = if pure_greedy {
+                    let tok_gpu = ops::indexing::argmax_axis(&l, -1, false)?;
+                    self.eval_session(s, &[&tok_gpu])?;
+                    mx::to_vec_i32(&tok_gpu)?[0] as u32
+                } else {
+                    self.eval_session(s, &[&l])?;
+                    sampler.sample(&logits_row(&l, 0)?, seen)
+                };
+                if !emit(next, st, seen) {
+                    return Ok(());
+                }
+                if let Some(sm) = sam.as_mut() {
+                    sm.push_and_advance(next);
+                }
+                x = next;
+                continue;
+            };
+
+            let k = drafts.len();
+            st.drafted += k;
+            if used_sam {
+                st.sam_drafted += k;
+            } else {
+                st.mtp_drafted += k;
+            }
+
+            // 2. Single-pass batched trunk verification of `[x, drafts...]`.
+            let old_h = s.last_h.clone().unwrap();
+            let mut batch = Vec::with_capacity(k + 1);
+            batch.push(x);
+            batch.extend_from_slice(&drafts);
+            let (out, ck) = m.forward(&mut s.cache, &batch, Logits::All, true)?;
+            let logits = out.logits.unwrap();
+
+            let mut n_acc = 0;
+            let mut next = 0;
+            let mut done = false;
+            if pure_greedy {
+                let toks_gpu = ops::indexing::argmax_axis(&logits, -1, false)?;
+                eval_all(&[&toks_gpu, &out.h])?;
+                let toks = mx::to_vec_i32(&toks_gpu)?;
+                for i in 0..=k {
+                    let t = toks[i] as u32;
+                    if i < k && t == drafts[i] {
+                        n_acc += 1;
+                        if !emit(t, st, seen) {
+                            done = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    next = t;
+                    break;
+                }
+            } else {
+                eval_all(&[&logits, &out.h])?;
+                let host = mx::to_vec_f32(&logits)?;
+                for i in 0..=k {
+                    let t = sampler.sample(&host[i * v..(i + 1) * v], seen);
+                    if i < k && t == drafts[i] {
+                        n_acc += 1;
+                        if !emit(t, st, seen) {
+                            done = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    next = t;
+                    break;
+                }
+            }
+            st.accepted += n_acc;
+            if used_sam {
+                st.sam_accepted += n_acc;
+                if n_acc == 0 {
+                    sam_cooldown = 4;
+                } else {
+                    sam_cooldown = 0;
+                }
+            } else {
+                st.mtp_accepted += n_acc;
+                sam_cooldown = sam_cooldown.saturating_sub(1);
+            }
+
+            // Update SAM with every accepted draft token.
+            if let Some(sm) = sam.as_mut() {
+                for &t in &drafts[..n_acc] {
+                    sm.push_and_advance(t);
+                }
+            }
+
+            // 3. Exact cache rollback to accepted prefix (`1 + n_acc`).
+            let n_keep = 1 + n_acc;
+            s.cache.rollback(ck.unwrap(), n_keep)?;
+            s.last_h = Some(slice(&out.h, 0, n_keep as i32 - 1, n_keep as i32)?);
+
+            // Track whether MTP cache already contains `x` at position `p`.
+            let mtp_had_x = if used_sam {
+                prefetched.take().is_some()
+            } else {
+                // MTP branch truncated back to `p + 1` (keeping `x` paired with trunk `old_h`).
+                if let Some(mtp) = s.mtp.as_mut() {
+                    mtp.truncate(p + 1, m.cfg.kpool);
+                }
+                true
+            };
+
+            let keep_going = !done && emit(next, st, seen);
+            if keep_going {
+                if let Some(sm) = sam.as_mut() {
+                    sm.push_and_advance(next);
+                }
+            }
+
+            // Queue newly committed trunk tokens for MTP catchup if MTP cache is active.
+            if s.mtp.is_some() {
+                if !mtp_had_x {
+                    pending_mtp_toks.push(x);
+                    pending_mtp_h.push(old_h);
+                }
+                if n_acc > 0 {
+                    pending_mtp_toks.extend_from_slice(&drafts[..n_acc]);
+                    pending_mtp_h.push(slice(&out.h, 0, 0, n_acc as i32)?);
+                }
+            }
+
+            if !keep_going {
+                // Stopping: flush any deferred MTP catchup so `mtp.pos == s.cache.pos` for next turn.
+                if s.mtp.is_some() {
+                    let _ = flush_pending_mtp(s, &mut pending_mtp_toks, &mut pending_mtp_h, None, Logits::None)?;
+                }
+                self.eval_session(s, &[])?;
+                return Ok(());
+            }
+
+            // 4. Peek whether the next step will hit SAM:
+            //    - If SAM will hit (or MTP is disabled): skip `mtp_forward` completely this step!
+            //    - Otherwise (MTP will run next): fuse catchup + next step's 1st draft into ONE call!
+            let next_is_sam = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown)).is_some();
+            if use_mtp && !next_is_sam {
+                let h_for_next = s.last_h.clone().unwrap();
+                let (lg, h_mtp) = flush_pending_mtp(
+                    s,
+                    &mut pending_mtp_toks,
+                    &mut pending_mtp_h,
+                    Some((next, h_for_next)),
+                    Logits::Last,
+                )?
+                .expect("extra_tok guarantees non-empty");
+                let d0_gpu = ops::indexing::argmax_axis(lg.as_ref().unwrap(), -1, false)?;
+                let rows = h_mtp.shape()[0];
+                let h0 = slice(&h_mtp, 0, rows - 1, rows)?;
+                self.eval_session(s, &[&d0_gpu, &h0])?;
+                let d0 = mx::to_vec_i32(&d0_gpu)?[0] as u32;
+                prefetched = Some((d0, h0));
+            } else {
+                self.eval_session(s, &[])?;
+            }
+            x = next;
+        }
+    }
+}

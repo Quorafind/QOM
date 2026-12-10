@@ -1,0 +1,15 @@
+//! Qwen4-35B-A3B inference on Apple Silicon: Rust + MLX + hand-written Metal kernels.
+
+pub mod discover;
+pub mod engine;
+pub mod gguf;
+pub mod gui;
+pub mod kernels;
+pub mod model;
+pub mod mx;
+pub mod quant;
+pub mod sam;
+pub mod sampler;
+pub mod selftest;
+pub mod server;
+pub mod tokenizer;

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.uu-keepalive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/sbin/uu-keepalive</string>
+		<!-- never killed, besides UU, system processes and terminals (name prefixes, comma-separated) -->
+		<string>--protect</string>
+		<string>claude</string>
+		<!-- killed first when memory runs out (name prefixes); replaces the built-in list -->
+		<string>--expendable</string>
+		<string>qwen4,python,Python,ollama,llama-server</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>Nice</key>
+	<integer>-10</integer>
+	<key>StandardErrorPath</key>
+	<string>/var/log/uu-keepalive.err</string>
+</dict>
+</plist>

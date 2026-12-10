@@ -1,0 +1,43 @@
+[package]
+name = "qwen4"
+version = "0.1.0"
+edition = "2024"
+description = "Qwen4-35B-A3B (GSQ-RCO GGUF) inference on Apple Silicon: Rust + MLX + hand-written Metal kernels"
+license = "MIT"
+
+[[bin]]
+name = "qwen4"
+path = "src/main.rs"
+
+[dependencies]
+mlx-rs = "0.34"
+mlx-sys = "0.7"
+anyhow = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+memmap2 = "0.9"
+half = "2.7"
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["loader", "json", "builtins"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+tokio-stream = "0.1"
+futures = "0.3"
+rand = "0.9"
+libc = "0.2"
+cpui = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

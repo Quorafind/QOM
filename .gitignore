@@ -1,0 +1,24 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Packaged macOS .app / release archives
+/dist/
+*.dmg
+*.zip
+
+# Model weights & tokenizers (too large for git)
+*.gguf
+*.gguf.*
+*.aria2
+*.safetensors
+/models/
+
+# macOS & editor noise
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
