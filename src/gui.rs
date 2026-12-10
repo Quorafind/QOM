@@ -18,6 +18,7 @@ use crate::engine::{CacheTier, Engine, EngineOpts, SpecMode};
 use crate::kv_store::{self, FlashKvStore};
 use crate::model::Model;
 use crate::model::cache::KvQuant;
+use crate::model::dflash2::DFlash2;
 use crate::mx;
 use crate::sampler::SamplingParams;
 use crate::server::{MODEL_ID, Piece, RunningServer, ServerPhase, SharedTelemetry, Telemetry};
@@ -157,6 +158,7 @@ impl QwenApp {
             init_tele.model_dir = mf.dir.display().to_string();
             init_tele.has_ngram = mf.ngram.is_some();
             init_tele.has_vision = mf.mmproj.is_some();
+            init_tele.has_dflash2 = mf.dflash2.is_some();
             init_tele.model_gb = mf.model_bytes as f64 / 1e9;
         }
 
@@ -277,6 +279,7 @@ impl QwenApp {
             s.model_dir = mf.dir.display().to_string();
             s.has_ngram = mf.ngram.is_some();
             s.has_vision = mf.mmproj.is_some();
+            s.has_dflash2 = mf.dflash2.is_some();
             s.model_gb = mf.model_bytes as f64 / 1e9;
             s.host = host.clone();
             s.port = port;
@@ -297,9 +300,23 @@ impl QwenApp {
         std::thread::Builder::new()
             .name("mlx-engine".into())
             .spawn(move || {
-                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64, FlashKvStore, u64, bool)> {
+                let res = (|| -> Result<(Engine, RunningServer, crate::server::EngineJobs, f64, FlashKvStore, u64, bool, bool)> {
                     let tok = Tok::load(&mf.tokenizer)?;
-                    let load_mtp = spec_mode.uses_mtp() && draft > 0;
+                    let dflash2 = if spec_mode.uses_dflash2() {
+                        match mf.dflash2.as_deref() {
+                            Some(p) => match DFlash2::load(p) {
+                                Ok(d) => Some(d),
+                                Err(e) => {
+                                    eprintln!("warning: failed to load DFlash2 drafter {}: {e:#}", p.display());
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let load_mtp = spec_mode.uses_mtp() && draft > 0 && dflash2.is_none();
                     let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
                     let vision = match mf.mmproj.as_deref() {
                         Some(p) => match VisionEncoder::load(p) {
@@ -312,6 +329,7 @@ impl QwenApp {
                         None => None,
                     };
                     let has_vision = vision.is_some();
+                    let has_dflash2 = dflash2.is_some();
                     let model_sig = kv_store::model_fingerprint(&mf.model, &model.cfg, mf.ngram.is_some());
                     let kv_store = FlashKvStore::open(
                         kv_store::default_cache_dir(),
@@ -333,6 +351,7 @@ impl QwenApp {
                             max_ctx,
                         },
                         vision: vision.clone(),
+                        dflash2,
                     };
                     let mut sampling = SamplingParams::default();
                     if effort == Effort::Off {
@@ -350,14 +369,15 @@ impl QwenApp {
                         tele.clone(),
                         kv_store.clone(),
                     )?;
-                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision))
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision, has_dflash2))
                 })();
                 match res {
-                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision)) => {
+                    Ok((engine, srv, jrx, wired_gb, kv_store, model_sig, has_vision, has_dflash2)) => {
                         let ks = kv_store.stats();
                         tele.update(|s| {
                             s.wired_gb = wired_gb;
                             s.has_vision = has_vision;
+                            s.has_dflash2 = has_dflash2;
                             s.ssd_entries = ks.entries;
                             s.ssd_used_bytes = ks.total_bytes;
                         });
@@ -845,16 +865,21 @@ impl QwenApp {
                 },
                 kv_sub,
             );
-            let spec_val = if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 {
-                let total_d = snap.last_sam_drafted + snap.last_mtp_drafted;
-                let total_a = snap.last_sam_accepted + snap.last_mtp_accepted;
+            let spec_val = if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 || snap.last_dflash_drafted > 0 {
+                let total_d = snap.last_sam_drafted + snap.last_mtp_drafted + snap.last_dflash_drafted;
+                let total_a = snap.last_sam_accepted + snap.last_mtp_accepted + snap.last_dflash_accepted;
                 format!("{:.0}%", 100.0 * total_a as f64 / total_d as f64)
             } else if snap.spec_mode == SpecMode::Off {
                 "关闭".into()
             } else {
                 "待测".into()
             };
-            let spec_sub = if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 {
+            let spec_sub = if snap.last_dflash_drafted > 0 {
+                format!(
+                    "DFlash2 {}/{} · SAM {}/{}",
+                    snap.last_dflash_accepted, snap.last_dflash_drafted, snap.last_sam_accepted, snap.last_sam_drafted
+                )
+            } else if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 {
                 format!(
                     "SAM {}/{} · MTP {}/{}",
                     snap.last_sam_accepted, snap.last_sam_drafted, snap.last_mtp_accepted, snap.last_mtp_drafted
@@ -881,6 +906,9 @@ impl QwenApp {
                         ui.icon(IconName::Zap).text_color(theme.accent);
                         ui.text("融合加速引擎 + FlashKV 多 Agent 分层缓存").font_semibold();
                         ui.spacer();
+                        if snap.has_dflash2 {
+                            ui.badge("DFlash2 已挂载").tone(Tone::Accent);
+                        }
                         if snap.has_vision {
                             ui.badge("CPU 视觉 mmproj · 0 显存").tone(Tone::Accent);
                         }
@@ -905,9 +933,10 @@ impl QwenApp {
                     ui.row().w_fill().items_center().gap(10).children(|ui| {
                         ui.segmented(&mut self.spec_mode).small().children(|g| {
                             g.item(SpecMode::Off, "关闭");
-                            g.item(SpecMode::Mtp, "原生 MTP");
-                            g.item(SpecMode::Sam, "SamLookup");
-                            g.item(SpecMode::Hybrid, "SAM + MTP 混合");
+                            g.item(SpecMode::Mtp, "MTP");
+                            g.item(SpecMode::Sam, "SAM");
+                            g.item(SpecMode::DFlash2, "DFlash2");
+                            g.item(SpecMode::Hybrid, "混合加速");
                         });
                         ui.spacer();
                         let dirty = self.spec_mode != snap.spec_mode
@@ -1312,7 +1341,8 @@ impl QwenApp {
                             g.item(SpecMode::Off, "关闭");
                             g.item(SpecMode::Mtp, "原生 MTP");
                             g.item(SpecMode::Sam, "SamLookup");
-                            g.item(SpecMode::Hybrid, "SAM + MTP 混合");
+                            g.item(SpecMode::DFlash2, "DFlash2");
+                            g.item(SpecMode::Hybrid, "混合加速");
                         });
                     });
 

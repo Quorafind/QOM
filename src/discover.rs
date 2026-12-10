@@ -81,10 +81,34 @@ pub struct ModelFiles {
     pub model: PathBuf,
     pub ngram: Option<PathBuf>,
     pub mmproj: Option<PathBuf>,
+    pub dflash2: Option<PathBuf>,
     pub tokenizer: PathBuf,
     pub display_name: String,
     pub model_bytes: u64,
     pub ngram_bytes: u64,
+}
+
+fn find_dflash2_dir(dir: &Path) -> Option<PathBuf> {
+    let is_valid = |p: &Path| p.join("config.json").is_file() && p.join("model.safetensors").is_file();
+    for name in ["dflash2", "dflash", "Qwen4-35B-A3B-DFlash2", "Qwen4-35B-A3B-Dflash2"] {
+        let cand = dir.join(name);
+        if is_valid(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if n.to_ascii_lowercase().contains("dflash") && is_valid(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl ModelFiles {
@@ -113,6 +137,7 @@ impl ModelFiles {
             let l = n.to_ascii_lowercase();
             l.starts_with("mmproj") && l.ends_with(".gguf")
         });
+        let dflash2 = find_dflash2_dir(&dir);
 
         let display_name = model
             .file_stem()
@@ -122,7 +147,7 @@ impl ModelFiles {
         let model_bytes = std::fs::metadata(&model).map(|m| m.len()).unwrap_or(0);
         let ngram_bytes = ngram.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
 
-        Some(Self { dir, model, ngram, mmproj, tokenizer, display_name, model_bytes, ngram_bytes })
+        Some(Self { dir, model, ngram, mmproj, dflash2, tokenizer, display_name, model_bytes, ngram_bytes })
     }
 
     /// Resolves explicit CLI arguments or falls back to drop-in auto-discovery.
@@ -160,11 +185,13 @@ impl ModelFiles {
                 let l = n.to_ascii_lowercase();
                 l.starts_with("mmproj") && l.ends_with(".gguf")
             });
+            let dflash2 = find_dflash2_dir(&dir);
             return Ok(Self {
                 dir,
                 model: m.to_path_buf(),
                 ngram: ng,
                 mmproj,
+                dflash2,
                 tokenizer: tok,
                 display_name,
                 model_bytes,

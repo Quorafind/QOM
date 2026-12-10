@@ -58,6 +58,8 @@ pub struct RequestLog {
     pub sam_drafted: usize,
     pub mtp_accepted: usize,
     pub mtp_drafted: usize,
+    pub dflash_accepted: usize,
+    pub dflash_drafted: usize,
     pub tokens_per_step: f64,
     pub error: Option<String>,
 }
@@ -70,6 +72,7 @@ pub struct Telemetry {
     pub model_dir: String,
     pub has_ngram: bool,
     pub has_vision: bool,
+    pub has_dflash2: bool,
     pub model_gb: f64,
     pub wired_gb: f64,
     pub host: String,
@@ -98,6 +101,8 @@ pub struct Telemetry {
     pub last_sam_drafted: usize,
     pub last_mtp_accepted: usize,
     pub last_mtp_drafted: usize,
+    pub last_dflash_accepted: usize,
+    pub last_dflash_drafted: usize,
     pub last_tokens_per_step: f64,
     pub last_cached_tokens: usize,
     pub last_cache_tier: CacheTier,
@@ -115,6 +120,7 @@ impl Default for Telemetry {
             model_dir: String::new(),
             has_ngram: false,
             has_vision: false,
+            has_dflash2: false,
             model_gb: 0.0,
             wired_gb: 0.0,
             host: "127.0.0.1".into(),
@@ -143,6 +149,8 @@ impl Default for Telemetry {
             last_sam_drafted: 0,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
+            last_dflash_accepted: 0,
+            last_dflash_drafted: 0,
             last_tokens_per_step: 1.0,
             last_cached_tokens: 0,
             last_cache_tier: CacheTier::None,
@@ -2108,6 +2116,14 @@ fn engine_loop(
                 if stats.sam_drafted > 0 {
                     spec_note.push_str(&format!(" | SAM {}/{}", stats.sam_accepted, stats.sam_drafted));
                 }
+                if stats.dflash_drafted > 0 {
+                    spec_note.push_str(&format!(
+                        " | DFlash2 {}/{} ({:.0}%)",
+                        stats.dflash_accepted,
+                        stats.dflash_drafted,
+                        100.0 * stats.dflash_accepted as f64 / stats.dflash_drafted as f64
+                    ));
+                }
                 if stats.mtp_drafted > 0 {
                     spec_note.push_str(&format!(
                         " | MTP {}/{} ({:.0}%)",
@@ -2146,6 +2162,8 @@ fn engine_loop(
                         sam_drafted: stats.sam_drafted,
                         mtp_accepted: stats.mtp_accepted,
                         mtp_drafted: stats.mtp_drafted,
+                        dflash_accepted: stats.dflash_accepted,
+                        dflash_drafted: stats.dflash_drafted,
                         tokens_per_step: stats.tokens_per_step(),
                         error: None,
                     };
@@ -2170,6 +2188,8 @@ fn engine_loop(
                         s.last_sam_drafted = log.sam_drafted;
                         s.last_mtp_accepted = log.mtp_accepted;
                         s.last_mtp_drafted = log.mtp_drafted;
+                        s.last_dflash_accepted = log.dflash_accepted;
+                        s.last_dflash_drafted = log.dflash_drafted;
                         s.last_tokens_per_step = log.tokens_per_step;
                         s.last_cached_tokens = log.cached_tokens;
                         s.last_prompt_tokens = log.prompt_tokens;
@@ -2206,6 +2226,8 @@ fn engine_loop(
                             sam_drafted: 0,
                             mtp_accepted: 0,
                             mtp_drafted: 0,
+                            dflash_accepted: 0,
+                            dflash_drafted: 0,
                             tokens_per_step: 1.0,
                             error: Some(msg.clone()),
                         });
@@ -2352,6 +2374,7 @@ pub fn serve(
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let tok = Arc::new(crate::tokenizer::Tok::load(&engine.tok_path)?);
     let has_vision = engine.vision.is_some();
+    let has_dflash2 = engine.dflash2.is_some();
     let kv_quant_str = engine.opts.kv_quant.as_str();
     let max_ctx = engine.opts.max_ctx;
     let state = AppState {
@@ -2394,6 +2417,10 @@ pub fn serve(
                 eprintln!(
                     "  • CPU Vision:       {}",
                     if has_vision { "ENABLED (mmproj on Apple AMX CPU, 0 GPU VRAM)" } else { "disabled (no mmproj GGUF found)" }
+                );
+                eprintln!(
+                    "  • DFlash2 Drafter:  {}",
+                    if has_dflash2 { "ENABLED (5-layer block diffusion, 7 parallel drafts/step)" } else { "disabled (no dflash2/ folder found)" }
                 );
                 axum::serve(listener, app).await.expect("server");
             });

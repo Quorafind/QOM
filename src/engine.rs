@@ -10,6 +10,7 @@ use mlx_rs::{Array, Dtype, ops};
 use crate::grammar::JsonGrammar;
 use crate::kv_store::{self, FlashKvStore};
 use crate::model::cache::{KvQuant, MtpCache, Snapshot};
+use crate::model::dflash2::{DFlash2, DFlash2Cache};
 use crate::model::{Cache, Logits, Model};
 use crate::mx::{self, concat, slice};
 use crate::sam::SamLookup;
@@ -26,7 +27,9 @@ pub enum SpecMode {
     Mtp,
     /// Zero-weight Suffix Automaton (`SamLookup`) burst drafting only.
     Sam,
-    /// Hybrid `SamLookup` + native MTP fallback (best overall throughput, 100% lossless).
+    /// DFlash2 block-diffusion drafter (7 parallel draft tokens per pass).
+    DFlash2,
+    /// Hybrid (`SamLookup` + `DFlash2` when loaded, else `SamLookup` + `MTP`, 100% lossless).
     Hybrid,
 }
 
@@ -36,8 +39,9 @@ impl SpecMode {
             "off" | "none" | "false" => Ok(Self::Off),
             "mtp" => Ok(Self::Mtp),
             "sam" | "samlookup" => Ok(Self::Sam),
-            "hybrid" | "auto" | "both" | "sam+mtp" => Ok(Self::Hybrid),
-            _ => Err(anyhow!("unknown spec mode {s:?} (off, mtp, sam, hybrid)")),
+            "dflash" | "dflash2" => Ok(Self::DFlash2),
+            "hybrid" | "auto" | "both" | "sam+mtp" | "sam+dflash2" => Ok(Self::Hybrid),
+            _ => Err(anyhow!("unknown spec mode {s:?} (off, mtp, sam, dflash2, hybrid)")),
         }
     }
 
@@ -46,6 +50,7 @@ impl SpecMode {
             Self::Off => "off",
             Self::Mtp => "mtp",
             Self::Sam => "sam",
+            Self::DFlash2 => "dflash2",
             Self::Hybrid => "hybrid",
         }
     }
@@ -55,7 +60,8 @@ impl SpecMode {
             Self::Off => "关闭",
             Self::Mtp => "原生 MTP",
             Self::Sam => "SamLookup",
-            Self::Hybrid => "SAM + MTP 混合",
+            Self::DFlash2 => "DFlash2",
+            Self::Hybrid => "混合加速",
         }
     }
 
@@ -65,6 +71,10 @@ impl SpecMode {
 
     pub fn uses_sam(self) -> bool {
         matches!(self, Self::Sam | Self::Hybrid)
+    }
+
+    pub fn uses_dflash2(self) -> bool {
+        matches!(self, Self::DFlash2 | Self::Hybrid)
     }
 }
 
@@ -106,11 +116,14 @@ pub struct Engine {
     pub opts: EngineOpts,
     /// Optional pure-CPU `mmproj` vision encoder (0 GPU VRAM).
     pub vision: Option<Arc<VisionEncoder>>,
+    /// Optional DFlash2 block-diffusion drafter (7 parallel draft tokens per step).
+    pub dflash2: Option<DFlash2>,
 }
 
 pub struct Session {
     pub cache: Cache,
     pub mtp: Option<MtpCache>,
+    pub dflash: Option<DFlash2Cache>,
     /// trunk residual of the last processed position, [1, hc*D] (the MTP head's next h)
     last_h: Option<Array>,
     /// state at the end of the last prompt: a follow-up turn resumes from it even when the
@@ -124,7 +137,7 @@ pub struct Session {
 impl Session {
     pub fn from_restored(cache: Cache, last_h: Option<Array>, mtp: Option<MtpCache>) -> Self {
         let snap = if cache.pos > 0 { Some((cache.snapshot(), last_h.clone())) } else { None };
-        Self { cache, mtp, last_h, snap, shared_snap: None }
+        Self { cache, mtp, dflash: None, last_h, snap, shared_snap: None }
     }
 
     pub fn last_h(&self) -> Option<&Array> {
@@ -187,6 +200,8 @@ pub struct GenStats {
     pub sam_accepted: usize,
     pub mtp_drafted: usize,
     pub mtp_accepted: usize,
+    pub dflash_drafted: usize,
+    pub dflash_accepted: usize,
     pub decode_steps: usize,
     pub finish: &'static str,
 }
@@ -225,21 +240,28 @@ fn logits_row(logits: &Array, row: i32) -> Result<Vec<f32>> {
 
 impl Engine {
     pub fn new_session(&self) -> Result<Session> {
-        let want_mtp = self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
-        self.new_session_with(want_mtp)
+        let want_spec = (self.opts.spec_mode.uses_mtp() && self.opts.draft > 0)
+            || (self.opts.spec_mode.uses_dflash2() && self.dflash2.is_some());
+        self.new_session_with(want_spec)
     }
 
-    /// A session that decodes with MTP speculation when `speculative` (and the model has MTP).
+    /// A session that decodes with MTP/DFlash2 speculation when `speculative`.
     pub fn new_session_with(&self, speculative: bool) -> Result<Session> {
         let cfg = &self.model.cfg;
         let q = self.opts.kv_quant;
+        let dflash = if speculative && self.opts.spec_mode.uses_dflash2() {
+            self.dflash2.as_ref().map(|df| df.new_cache())
+        } else {
+            None
+        };
         Ok(Session {
             cache: Cache::new_with_quant(cfg, q)?,
-            mtp: if self.model.mtp.is_some() && speculative {
+            mtp: if self.model.mtp.is_some() && speculative && (self.opts.spec_mode.uses_mtp() || dflash.is_none()) {
                 Some(MtpCache::new_with_quant(cfg, q)?)
             } else {
                 None
             },
+            dflash,
             last_h: None,
             snap: None,
             shared_snap: None,
@@ -251,6 +273,9 @@ impl Engine {
         if let Some(m) = &s.mtp {
             v.extend(m.attn.arrays());
         }
+        if let Some(df) = &s.dflash {
+            v.extend(df.arrays());
+        }
         if let Some(h) = &s.last_h {
             v.push(h);
         }
@@ -258,7 +283,7 @@ impl Engine {
         eval_all(&v)
     }
 
-    /// Feeds `tokens` to the trunk (and the MTP head's cache), returning the logits of the last one.
+    /// Feeds `tokens` to the trunk (and the MTP / DFlash2 caches), returning the logits of the last one.
     /// When `vision` is `Some((img_tok, flat_embeds, cursor))`, visual embeddings are spliced into
     /// every `img_tok` position across prefill chunks.
     fn feed(
@@ -273,9 +298,14 @@ impl Engine {
         let chunk = self.opts.prefill_chunk.max(1);
         let mut last = None;
         let n_chunks = tokens.len().div_ceil(chunk);
+        let cap_layers: &[usize] = match (&self.dflash2, &s.dflash) {
+            (Some(df), Some(dc)) if dc.pos == s.cache.pos => &df.cfg.capture_layers,
+            _ => &[],
+        };
         for (ci, c) in tokens.chunks(chunk).enumerate() {
             let is_last = ci + 1 == n_chunks;
             let want = if is_last && want_logits { Logits::Last } else { Logits::None };
+            let chunk_pos0 = s.cache.pos;
             let chunk_vis = if let Some((img_tok, flat, ref mut cursor)) = vision {
                 let n_img = c.iter().filter(|&&t| t == img_tok).count();
                 if n_img > 0 {
@@ -289,8 +319,11 @@ impl Engine {
             } else {
                 None
             };
-            let (out, _) = m.forward_with_vision(&mut s.cache, c, chunk_vis, want, false)?;
+            let (out, _) = m.forward_full(&mut s.cache, c, chunk_vis, cap_layers, want, false)?;
             let t = c.len() as i32;
+            if let (Some(df), Some(dc), Some(aux)) = (&self.dflash2, s.dflash.as_mut(), out.aux.as_ref()) {
+                df.append_context(dc, aux, chunk_pos0)?;
+            }
             if let Some(mtp) = s.mtp.as_mut() {
                 // pair each token with the trunk h of the position before it
                 let prev = match &s.last_h {
@@ -342,6 +375,9 @@ impl Engine {
                     if let Some(m) = s.mtp.as_mut() {
                         m.truncate(p, self.model.cfg.kpool);
                     }
+                    if let Some(dc) = s.dflash.as_mut() {
+                        dc.truncate(p);
+                    }
                     s.last_h = h.clone();
                 }
             } else if let Some((snap, h)) = s.snap.as_ref() {
@@ -349,12 +385,15 @@ impl Engine {
                 if let Some(m) = s.mtp.as_mut() {
                     m.truncate(p, self.model.cfg.kpool);
                 }
+                if let Some(dc) = s.dflash.as_mut() {
+                    dc.truncate(p);
+                }
                 s.last_h = h.clone();
             }
             return Ok(p);
         }
         if cached > 0 {
-            *s = self.new_session_with(s.mtp.is_some())?;
+            *s = self.new_session_with(s.mtp.is_some() || s.dflash.is_some())?;
         }
         Ok(0)
     }
@@ -538,9 +577,12 @@ impl Engine {
         }
 
         let use_sam = self.opts.spec_mode.uses_sam() && self.opts.sam_draft > 0;
-        let use_mtp = s.mtp.is_some() && self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
+        let use_dflash = self.dflash2.is_some()
+            && self.opts.spec_mode.uses_dflash2()
+            && s.dflash.as_ref().is_some_and(|dc| dc.pos == s.cache.pos);
+        let use_mtp = !use_dflash && s.mtp.is_some() && self.opts.spec_mode.uses_mtp() && self.opts.draft > 0;
 
-        if use_sam || use_mtp {
+        if use_sam || use_dflash || use_mtp {
             let sam = if use_sam {
                 let mut sm = SamLookup::from_tokens(prompt);
                 sm.push_and_advance(x);
@@ -548,7 +590,7 @@ impl Engine {
             } else {
                 None
             };
-            self.decode_speculative(s, &mut st, &mut sampler, &mut seen, x, sam, use_mtp, &mut emit)?;
+            self.decode_speculative(s, &mut st, &mut sampler, &mut seen, x, sam, use_dflash, use_mtp, &mut emit)?;
         } else if sampler.is_greedy() && sampler.p.presence_penalty == 0.0 {
             loop {
                 st.decode_steps += 1;
@@ -581,8 +623,9 @@ impl Engine {
 
     /// Unified lossless speculative decoder supporting:
     /// - `SamLookup` (Suffix Automaton burst drafting, 0 GPU draft cost)
+    /// - `DFlash2` (5-layer block-diffusion parallel drafter, 7 draft tokens per pass)
     /// - Native MTP head (single-call fused catchup + prefetch)
-    /// - `Hybrid` (`SamLookup` first with lazy batched MTP sync, seamless MTP fallback on SAM miss)
+    /// - `Hybrid` (`SamLookup` + `DFlash2` when loaded, else `SamLookup` + `MTP`)
     #[allow(clippy::too_many_arguments)]
     fn decode_speculative(
         &self,
@@ -592,6 +635,7 @@ impl Engine {
         seen: &mut Vec<u32>,
         mut x: u32,
         mut sam: Option<SamLookup>,
+        use_dflash: bool,
         use_mtp: bool,
         emit: &mut impl FnMut(u32, &mut GenStats, &mut Vec<u32>) -> bool,
     ) -> Result<()> {
@@ -601,6 +645,11 @@ impl Engine {
         let sam_min = self.opts.sam_min_match.max(1);
         let pure_greedy = sampler.is_greedy() && sampler.p.presence_penalty == 0.0;
         let v = m.cfg.n_vocab;
+        let dflash_cap: &[usize] = if use_dflash {
+            &self.dflash2.as_ref().unwrap().cfg.capture_layers
+        } else {
+            &[]
+        };
 
         // Prefetched 1st MTP draft token & its MTP hidden state (when MTP already processed `x`).
         let mut prefetched: Option<(u32, Array)> = None;
@@ -612,15 +661,19 @@ impl Engine {
         // so novel prose stays at full MTP speed without false-positive batched passes.
         let mut sam_cooldown: usize = 0;
 
-        let pick_sam = |sm: &SamLookup, cooldown: usize| -> Option<Vec<u32>> {
-            let eff_min = if cooldown > 0 { sam_min + 2 } else { sam_min };
+        let pick_sam = |sm: &SamLookup, cooldown: usize, with_dflash: bool| -> Option<Vec<u32>> {
+            let base_min = if with_dflash { sam_min.max(6) } else { sam_min };
+            let eff_min = if cooldown > 0 { base_min + 2 } else { base_min };
             let (mlen, mut d) = sm.draft(eff_min, sam_draft)?;
-            // Scale burst length gently on borderline matches (`mlen == sam_min`) to minimize
-            // wasted work on coincidental 4-token collisions while keeping full bursts on >= 5.
-            let cap = if mlen <= sam_min { sam_draft.min(4) } else { sam_draft };
+            let cap = if mlen <= base_min { sam_draft.min(4) } else { sam_draft };
             d.truncate(cap);
-            if d.is_empty() { None } else { Some(d) }
+            if d.is_empty() || (with_dflash && d.len() < 6) { None } else { Some(d) }
         };
+
+        // Adaptive DFlash2 verify width (4..=7): tracks recent accepted length so high-acceptance
+        // code/math uses the full 7-draft block while lower-acceptance prose avoids wasted MoE reads.
+        let max_df_k = self.dflash2.as_ref().map_or(7, |df| df.cfg.block_size.saturating_sub(1).max(1));
+        let mut df_ema_acc: f32 = max_df_k as f32 * 0.65;
 
         let flush_pending_mtp = |s: &mut Session,
                                  ptoks: &mut Vec<u32>,
@@ -648,11 +701,19 @@ impl Engine {
             st.decode_steps += 1;
             let p = s.cache.pos;
 
-            // 1. Check SamLookup first (< 5 µs on CPU).
-            let sam_hit = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown));
+            // 1. Check SamLookup first (< 5 µs on CPU). When DFlash2 is active, only let SAM
+            //    override DFlash2 on strong >=6-token suffix matches with >=6 draft tokens.
+            let sam_hit = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, use_dflash));
 
-            let (drafts, used_sam) = if let Some(d) = sam_hit {
-                (d, true)
+            // Draft source: 0 = SAM, 1 = DFlash2, 2 = MTP
+            let (drafts, draft_src) = if let Some(d) = sam_hit {
+                (d, 0u8)
+            } else if use_dflash {
+                let df = self.dflash2.as_ref().unwrap();
+                let dc = s.dflash.as_ref().unwrap();
+                let target_k = ((df_ema_acc + 2.2).ceil() as usize).clamp(4.min(max_df_k), max_df_k);
+                let d_vec = df.draft_block(dc, m, x, target_k)?;
+                (d_vec, 1u8)
             } else if use_mtp {
                 let mut d_vec = Vec::with_capacity(k_mtp);
                 let (mut td, mut h, start_i) = if let Some((d0, h0)) = prefetched.take() {
@@ -687,7 +748,7 @@ impl Engine {
                     d_vec.push(td);
                     h = h2;
                 }
-                (d_vec, false)
+                (d_vec, 2u8)
             } else {
                 // Sam-only mode and SAM missed: run a fast 1-token trunk step (zero draft overhead).
                 let (out, _) = m.forward(&mut s.cache, &[x], Logits::Last, false)?;
@@ -713,10 +774,10 @@ impl Engine {
 
             let k = drafts.len();
             st.drafted += k;
-            if used_sam {
-                st.sam_drafted += k;
-            } else {
-                st.mtp_drafted += k;
+            match draft_src {
+                0 => st.sam_drafted += k,
+                1 => st.dflash_drafted += k,
+                _ => st.mtp_drafted += k,
             }
 
             // 2. Single-pass batched trunk verification of `[x, drafts...]`.
@@ -724,7 +785,7 @@ impl Engine {
             let mut batch = Vec::with_capacity(k + 1);
             batch.push(x);
             batch.extend_from_slice(&drafts);
-            let (out, ck) = m.forward(&mut s.cache, &batch, Logits::All, true)?;
+            let (out, ck) = m.forward_full(&mut s.cache, &batch, None, dflash_cap, Logits::All, true)?;
             let logits = out.logits.unwrap();
 
             let mut n_acc = 0;
@@ -732,7 +793,11 @@ impl Engine {
             let mut done = false;
             if pure_greedy {
                 let toks_gpu = ops::indexing::argmax_axis(&logits, -1, false)?;
-                eval_all(&[&toks_gpu, &out.h])?;
+                if let Some(aux) = out.aux.as_ref() {
+                    eval_all(&[&toks_gpu, &out.h, aux])?;
+                } else {
+                    eval_all(&[&toks_gpu, &out.h])?;
+                }
                 let toks = mx::to_vec_i32(&toks_gpu)?;
                 for i in 0..=k {
                     let t = toks[i] as u32;
@@ -748,7 +813,11 @@ impl Engine {
                     break;
                 }
             } else {
-                eval_all(&[&logits, &out.h])?;
+                if let Some(aux) = out.aux.as_ref() {
+                    eval_all(&[&logits, &out.h, aux])?;
+                } else {
+                    eval_all(&[&logits, &out.h])?;
+                }
                 let host = mx::to_vec_f32(&logits)?;
                 for i in 0..=k {
                     let t = sampler.sample(&host[i * v..(i + 1) * v], seen);
@@ -765,16 +834,20 @@ impl Engine {
                 }
             }
             st.accepted += n_acc;
-            if used_sam {
-                st.sam_accepted += n_acc;
-                if n_acc == 0 {
-                    sam_cooldown = 4;
-                } else {
-                    sam_cooldown = 0;
+            match draft_src {
+                0 => {
+                    st.sam_accepted += n_acc;
+                    sam_cooldown = if n_acc == 0 { 4 } else { 0 };
                 }
-            } else {
-                st.mtp_accepted += n_acc;
-                sam_cooldown = sam_cooldown.saturating_sub(1);
+                1 => {
+                    st.dflash_accepted += n_acc;
+                    df_ema_acc = 0.75 * df_ema_acc + 0.25 * (n_acc as f32);
+                    sam_cooldown = sam_cooldown.saturating_sub(1);
+                }
+                _ => {
+                    st.mtp_accepted += n_acc;
+                    sam_cooldown = sam_cooldown.saturating_sub(1);
+                }
             }
 
             // Update SAM with every accepted draft token.
@@ -789,8 +862,16 @@ impl Engine {
             s.cache.rollback(ck.unwrap(), n_keep)?;
             s.last_h = Some(slice(&out.h, 0, n_keep as i32 - 1, n_keep as i32)?);
 
+            // Sync DFlash2 sliding-window context KV with the committed `n_keep` tokens!
+            if use_dflash {
+                if let (Some(df), Some(dc), Some(aux)) = (&self.dflash2, s.dflash.as_mut(), out.aux.as_ref()) {
+                    let aux_keep = slice(aux, 0, 0, n_keep as i32)?;
+                    df.append_context(dc, &aux_keep, p)?;
+                }
+            }
+
             // Track whether MTP cache already contains `x` at position `p`.
-            let mtp_had_x = if used_sam {
+            let mtp_had_x = if draft_src != 2 {
                 prefetched.take().is_some()
             } else {
                 // MTP branch truncated back to `p + 1` (keeping `x` paired with trunk `old_h`).
@@ -807,8 +888,8 @@ impl Engine {
                 }
             }
 
-            // Queue newly committed trunk tokens for MTP catchup if MTP cache is active.
-            if s.mtp.is_some() {
+            // Queue newly committed trunk tokens for MTP catchup if MTP cache is active (skipped when DFlash2 drives).
+            if use_mtp && s.mtp.is_some() {
                 if !mtp_had_x {
                     pending_mtp_toks.push(x);
                     pending_mtp_h.push(old_h);
@@ -821,7 +902,7 @@ impl Engine {
 
             if !keep_going {
                 // Stopping: flush any deferred MTP catchup so `mtp.pos == s.cache.pos` for next turn.
-                if s.mtp.is_some() {
+                if use_mtp && s.mtp.is_some() {
                     let _ = flush_pending_mtp(s, &mut pending_mtp_toks, &mut pending_mtp_h, None, Logits::None)?;
                 }
                 self.eval_session(s, &[])?;
@@ -829,10 +910,14 @@ impl Engine {
             }
 
             // 4. Peek whether the next step will hit SAM:
+            //    - When DFlash2 is active: skip the extra GPU sync barrier completely! `rollback` +
+            //      `append_context` stay lazy and fuse into the next step's `draft_block` submission!
             //    - If SAM will hit (or MTP is disabled): skip `mtp_forward` completely this step!
             //    - Otherwise (MTP will run next): fuse catchup + next step's 1st draft into ONE call!
-            let next_is_sam = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown)).is_some();
-            if use_mtp && !next_is_sam {
+            let next_is_sam = sam.as_ref().and_then(|sm| pick_sam(sm, sam_cooldown, use_dflash)).is_some();
+            if use_dflash {
+                // Keep lazy graph fused into next step's draft_block (or SAM verify)!
+            } else if use_mtp && !next_is_sam {
                 let h_for_next = s.last_h.clone().unwrap();
                 let (lg, h_mtp) = flush_pending_mtp(
                     s,

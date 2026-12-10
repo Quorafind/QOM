@@ -9,6 +9,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod dflash2;
 pub mod ple;
 pub mod mtp;
 pub mod weights;
@@ -49,13 +50,15 @@ pub struct Output {
     pub logits: Option<Array>,
     /// Trunk residual before the final mixer, [T, hc*D] f32 (the MTP head's input).
     pub h: Array,
+    /// Optional concatenated target-layer hidden states `[T, K*D]` f32 for DFlash2 drafting.
+    pub aux: Option<Array>,
 }
 
 impl Model {
     /// Runs `tokens` (positions cache.pos ..) through the trunk, updating `cache`.
     /// With `checkpoint`, records what `Cache::rollback` needs to keep only a prefix of them.
     pub fn forward(&self, cache: &mut Cache, tokens: &[u32], want: Logits, checkpoint: bool) -> Result<(Output, Option<Checkpoint>)> {
-        self.forward_with_vision(cache, tokens, None, want, checkpoint)
+        self.forward_full(cache, tokens, None, &[], want, checkpoint)
     }
 
     /// Like [`forward`], optionally replacing every `image_token_id` embedding row with pre-encoded
@@ -65,6 +68,21 @@ impl Model {
         cache: &mut Cache,
         tokens: &[u32],
         vision: Option<(u32, &[f32])>,
+        want: Logits,
+        checkpoint: bool,
+    ) -> Result<(Output, Option<Checkpoint>)> {
+        self.forward_full(cache, tokens, vision, &[], want, checkpoint)
+    }
+
+    /// Full trunk forward with optional CPU vision injection and optional DFlash2 auxiliary
+    /// hidden-state capture at `capture_layers` (each `il` captures the `[T, D]` output of
+    /// `layers[il].attn_mix`, i.e., `target_layer_id + 1`).
+    pub fn forward_full(
+        &self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        vision: Option<(u32, &[f32])>,
+        capture_layers: &[usize],
         want: Logits,
         checkpoint: bool,
     ) -> Result<(Output, Option<Checkpoint>)> {
@@ -110,6 +128,7 @@ impl Model {
         let mut res = ops::broadcast_to(&reshape(&x, &[t, 1, d])?, &[t, hc, d])?;
 
         let mut pre_xn: Option<Array> = None;
+        let mut aux_list: Vec<Array> = Vec::with_capacity(capture_layers.len());
         let n_layer = self.layers.len();
         for (il, layer) in self.layers.iter().enumerate() {
             if let (Some(p), Some(emb)) = (&layer.ple, &ple_emb) {
@@ -127,12 +146,23 @@ impl Model {
             } else {
                 None
             };
-            let (new_res, next_xn) = self.block(il, layer, cache, &res, pre_xn.as_ref(), next_norm, pos0, ck.as_mut())?;
+            let want_cap = !capture_layers.is_empty() && capture_layers.contains(&il);
+            let (new_res, next_xn, cap) =
+                self.block(il, layer, cache, &res, pre_xn.as_ref(), next_norm, pos0, ck.as_mut(), want_cap)?;
+            if let Some(c) = cap {
+                aux_list.push(c);
+            }
             res = new_res;
             pre_xn = next_xn;
         }
         cache.pos = pos0 + tokens.len();
 
+        let aux = if aux_list.is_empty() {
+            None
+        } else {
+            let refs: Vec<&Array> = aux_list.iter().collect();
+            Some(concat(&refs, 1)?)
+        };
         let h = reshape(&res, &[t, hc * d])?;
         let logits = match want {
             Logits::None => None,
@@ -146,7 +176,7 @@ impl Model {
             }
             Logits::All => Some(self.head_from_xn(&self.head_mix, pre_xn.as_ref().unwrap())?),
         };
-        Ok((Output { logits, h }, ck))
+        Ok((Output { logits, h, aux }, ck))
     }
 
     /// One transformer block: token mixer then MoE, each wrapped in a hyper-connection.
@@ -162,12 +192,14 @@ impl Model {
         next_norm: Option<&Array>,
         pos0: usize,
         ck: Option<&mut Checkpoint>,
-    ) -> Result<(Array, Option<Array>)> {
+        capture_attn_in: bool,
+    ) -> Result<(Array, Option<Array>, Option<Array>)> {
         let cfg = &self.cfg;
         let (cur, inject) = match pre_xn {
             Some(xn) => self.hc_mix_from_xn(&layer.attn_mix, xn)?,
             None => self.hc_mix(&layer.attn_mix, res)?,
         };
+        let captured = capture_attn_in.then(|| cur.clone());
         let cur = match &layer.mixer {
             Mixer::Gdn(g) => self.gdn(g, cache, il, &cur, ck)?,
             Mixer::Attn(a) => {
@@ -186,10 +218,15 @@ impl Model {
             Some(nw) => {
                 let (new_res, next_xn) =
                     fused::hc_combine_moe_norm(&res, &down, &mw, &sh, &shg, goff, li2, off2, nw, cfg.eps)?;
-                Ok((new_res, Some(next_xn)))
+                Ok((new_res, Some(next_xn), captured))
             }
-            None => Ok((fused::hc_combine_moe(&res, &down, &mw, &sh, &shg, goff, li2, off2)?, None)),
+            None => Ok((fused::hc_combine_moe(&res, &down, &mw, &sh, &shg, goff, li2, off2)?, None, captured)),
         }
+    }
+
+    /// Direct LM head projection on an already-normalized `[T, D]` tensor (used by DFlash2).
+    pub(crate) fn lm_head_hidden(&self, h: &Array) -> Result<Array> {
+        qmatmul(&self.output, h)
     }
 
     /// Final mixer (it is the output norm) and LM head.

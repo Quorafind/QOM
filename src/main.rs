@@ -11,6 +11,7 @@ use qwen4::engine::{Engine, EngineOpts, Flow, GenParams, SpecMode};
 use qwen4::gui::GuiConfig;
 use qwen4::model::Model;
 use qwen4::model::cache::KvQuant;
+use qwen4::model::dflash2::DFlash2;
 use qwen4::sampler::SamplingParams;
 use qwen4::tokenizer::{Effort, Message, StreamDecoder, Tok};
 use qwen4::vision::VisionEncoder;
@@ -44,6 +45,12 @@ struct Common {
     /// Disable automatic loading of CPU mmproj vision encoder
     #[arg(long, global = true, default_value_t = false)]
     no_vision: bool,
+    /// Optional DFlash2 draft model directory (default: auto-detected dflash2/ in --model-dir)
+    #[arg(long, global = true)]
+    dflash2: Option<PathBuf>,
+    /// Disable automatic loading of DFlash2 block-diffusion drafter
+    #[arg(long, global = true, default_value_t = false)]
+    no_dflash2: bool,
     /// KV cache quantization: q8 (default, ~48% less KV RAM & SSD) or f16
     #[arg(long, global = true, default_value = "q8")]
     kv_quant: String,
@@ -161,7 +168,22 @@ impl Common {
         let kv_quant = KvQuant::parse(&self.kv_quant)?;
         let tok = Tok::load(&mf.tokenizer)?;
         eprintln!("loading {}", mf.model.display());
-        let load_mtp = spec_mode.uses_mtp() && self.draft > 0;
+        let dflash2 = if self.no_dflash2 || !spec_mode.uses_dflash2() {
+            None
+        } else {
+            let df_path = self.dflash2.clone().or(mf.dflash2.clone());
+            match df_path {
+                Some(p) => match DFlash2::load(&p) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        eprintln!("warning: failed to load DFlash2 drafter {}: {e:#}", p.display());
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        let load_mtp = spec_mode.uses_mtp() && self.draft > 0 && dflash2.is_none();
         let model = Model::load(&mf.model, mf.ngram.as_deref(), load_mtp)?;
         let vision = if self.no_vision {
             None
@@ -195,6 +217,7 @@ impl Common {
                     max_ctx: self.max_ctx,
                 },
                 vision,
+                dflash2,
             },
             sig,
         ))
@@ -304,6 +327,14 @@ fn print_stats(st: &qwen4::engine::GenStats) {
     );
     if st.sam_drafted > 0 {
         line += &format!(" | SAM {}/{}", st.sam_accepted, st.sam_drafted);
+    }
+    if st.dflash_drafted > 0 {
+        line += &format!(
+            " | DFlash2 {}/{} ({:.0}%)",
+            st.dflash_accepted,
+            st.dflash_drafted,
+            100.0 * st.dflash_accepted as f64 / st.dflash_drafted as f64
+        );
     }
     if st.mtp_drafted > 0 {
         line += &format!(
@@ -433,7 +464,18 @@ fn bench(c: &Common, prompt_len: usize, n_gen: usize) -> Result<()> {
         st.decode_s,
         st.decode_tps(),
         if st.drafted > 0 {
-            format!(" (MTP accepted {}/{}; the bench prompt is repetitive, real text accepts fewer)", st.accepted, st.drafted)
+            format!(
+                " ({:.2} tok/step, accepted {}/{}; SAM {}/{}, DFlash2 {}/{}, MTP {}/{})",
+                st.tokens_per_step(),
+                st.accepted,
+                st.drafted,
+                st.sam_accepted,
+                st.sam_drafted,
+                st.dflash_accepted,
+                st.dflash_drafted,
+                st.mtp_accepted,
+                st.mtp_drafted,
+            )
         } else {
             String::new()
         }

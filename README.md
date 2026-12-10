@@ -34,7 +34,7 @@
 
 | 方案 | 实测 / 公开速度（括号内为硬件与权重） | 优势 | 不足 |
 |---|---|---|---|
-| **QOM（本项目）** | 48–49 tok/s 关投机 / **66–85 tok/s** 常规 / **121–144 tok/s** 代码改写（M6 32 GB, IQ3_XXS） | 32 GB 仅占 ~16.7 GB；原生 `.app`；三接口同开；内存+SSD 多 Agent 缓存；纯 CPU 识图（0 显存） | 仅支持 Qwen4-35B-A3B；未引入 DFlash2 与持久 Metal 循环 |
+| **QOM（本项目）** | 48–49 tok/s 关投机 / **66–111 tok/s** 常规（DFlash2） / **121–144 tok/s** 大段代码改写（M6 32 GB, IQ3_XXS） | 32 GB 仅占 ~16.5 GB；原生 `.app`；三接口同开；内置 DFlash2 + SAM 混合加速、内存+SSD 多 Agent 缓存、纯 CPU 识图（0 显存） | 仅支持 Qwen4-35B-A3B；未引入持久 Metal 循环，高带宽 Max/Ultra 机型极限并发不及 `sinter` |
 | **`llama.cpp`** | 60–120+ tok/s（M4 Pro / Max, 配 MTP） | 模型生态全；支持 Q4 KV 与 128K–256K 超长上下文；跨平台成熟 | 需手动调参（词典卸载/锁内存/mmproj）；桌面与 Anthropic/Responses 支持弱于专用网关 |
 | **`srbryers/sinter`** | 97 tok/s 无投机 / 162–362 tok/s（M3 Ultra 96 GB, 4-bit, DFlash2） | Metal 4 持久内核 + DFlash2，高带宽大内存机型与多路并发吞吐最高 | 偏高配大内存机型（4-bit 占内存大）；无桌面端与磁盘分层缓存 |
 | **`chenwainuo/qwen4_fast`** | 56.6 tok/s（M2 Pro 16 GB, IQ3_XXS, DFlash2+SAM） | 支持 Metal 与 CUDA（3090 482–560 / 5090 1,679 tok/s）；16 GB 可跑 | 纯命令行形态；无桌面端与三合一多 Agent 网关 |
@@ -49,11 +49,13 @@
 | 项目 | 实测值 |
 |---|---|
 | 首字填充速度 | 1,215 – 1,232 tok/s |
-| 关闭投机基线 | 48.1 – 48.9 tok/s |
-| 日常对话 / 推理（混合加速） | 66 – 85 tok/s |
-| 代码改写 / 重构 / JSON（混合加速） | 121.4 – 144.2 tok/s |
-| 锁定内存占用 | 约 16.7 GB（主权重 14.5 GB + 预留，词典留在 SSD） |
-| 冷启动加载时间 | 约 6.5 秒（含纯 CPU 视觉 1.25 秒） |
+| 关闭投机基线 | 48.0 – 48.8 tok/s |
+| 中文问答（DFlash2 / 混合加速） | 65.6 – 66.8 tok/s |
+| 原创 Rust 编码（SAM + DFlash2 混合） | 87.2 – 91.2 tok/s（比 MTP +20%） |
+| 数学推理（DFlash2 / 混合加速） | 111.4 – 111.5 tok/s（比 MTP +47%，较基线 2.3×） |
+| 大段代码改写 / 重构（SAM 爆发） | 121.4 – 144.2 tok/s |
+| 锁定内存占用 | 约 16.5 GB（含 DFlash2 仅 284 MB，词典留在 SSD） |
+| 冷启动加载时间 | 约 5.7 秒（DFlash2 加载 0.32 秒，CPU 视觉 1.25 秒） |
 | 磁盘缓存恢复耗时 | 约 62.9 ms |
 | 截图识别（512×192 PNG，纯 CPU 编图） | 编图 0.40s，端到端 0.88 – 0.96s，0 GPU 显存 |
 | 工具调用与 JSON 约束 | 并行工具调用、OpenAI/Anthropic 指定工具名、`json_object` 均通过验证 |
@@ -64,12 +66,12 @@
 
 ### 1. 下载模型
 
-运行下载脚本（支持断点续传，默认包含主模型、词典与 860 MB 视觉权重）：
+运行下载脚本（支持断点续传，默认包含主模型、词典、790 MB DFlash2 草稿权重与 860 MB 视觉权重）：
 
 ```bash
 ./scripts/download.sh
 # 使用镜像：HF_BASE=https://hf-mirror.com ./scripts/download.sh
-# 跳过视觉权重：MMPROJ=0 ./scripts/download.sh
+# 跳过视觉或 DFlash2：MMPROJ=0 DFLASH2=0 ./scripts/download.sh
 ```
 
 默认保存至 `~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF`，约需 40 GB 磁盘空间。
