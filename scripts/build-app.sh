@@ -26,6 +26,21 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp target/release/qwen4 "$MACOS_DIR/qwen4"
 chmod +x "$MACOS_DIR/qwen4"
 
+# MLX's Metal kernel library. The binary only knows where it sat on the build machine
+# (~/.mlx/lib/<key>/mlx.metallib), so ship it in the bundle; main() points MLX at this copy.
+METALLIB="${MLX_METALLIB:-}"
+if [[ -z "$METALLIB" ]]; then
+  for p in $(strings -n 8 target/release/qwen4 | grep -o '/[^[:space:]]*/mlx\.metallib' || true); do
+    if [[ -f "$p" ]]; then METALLIB="$p"; break; fi
+  done
+fi
+if [[ -z "$METALLIB" || ! -f "$METALLIB" ]]; then
+  echo "error: mlx.metallib not found; set MLX_METALLIB=/path/to/mlx.metallib" >&2
+  exit 1
+fi
+echo "==> Bundling $(basename "$METALLIB") ($(du -h "$METALLIB" | cut -f1))..."
+cp "$METALLIB" "$RES_DIR/mlx.metallib"
+
 # Embed pre-compiled macOS AppIcon.icns (with iconutil fallback if rebuilt from assets/AppIcon.png)
 ICON_ENTRY=""
 if [[ -f "assets/AppIcon.icns" ]]; then

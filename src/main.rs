@@ -228,7 +228,25 @@ impl Common {
     }
 }
 
+/// Inside `QOM.app`, MLX's Metal kernel library ships as `Contents/Resources/mlx.metallib`.
+/// MLX otherwise falls back to the path baked in at build time (`~/.mlx/lib/<key>/` on the build
+/// machine), which other Macs do not have, so point it at the bundled copy before Metal starts.
+fn use_bundled_metallib() {
+    let Some(macos) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return;
+    };
+    let lib = macos.join("../Resources/mlx.metallib");
+    if !macos.ends_with("Contents/MacOS") || !lib.is_file() {
+        return;
+    }
+    let lib = lib.canonicalize().unwrap_or(lib);
+    if let Err(e) = mlx_rs::metal::set_metallib_path(lib.to_string_lossy()) {
+        eprintln!("warning: could not use bundled {}: {e}", lib.display());
+    }
+}
+
 fn main() -> Result<()> {
+    use_bundled_metallib();
     let cli = Cli::parse();
     let c = &cli.common;
     let effort = Effort::parse(&c.effort)?;
