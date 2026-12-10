@@ -37,6 +37,9 @@ pub struct AppPrefs {
     /// Max context length guard (default: 32768)
     #[serde(default)]
     pub max_ctx: Option<usize>,
+    /// Rows per page on the call log page (10 / 50 / 100 / 1000).
+    #[serde(default)]
+    pub log_page_size: Option<usize>,
 }
 
 impl AppPrefs {

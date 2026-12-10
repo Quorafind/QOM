@@ -14,7 +14,7 @@ use cpui::{
 use tokio::sync::mpsc;
 
 use crate::discover::{self, AppPrefs, ModelFiles};
-use crate::engine::{CacheTier, Engine, EngineOpts, SpecMode};
+use crate::engine::{Engine, EngineOpts, SpecMode};
 use crate::kv_store::{self, FlashKvStore};
 use crate::model::Model;
 use crate::model::cache::KvQuant;
@@ -97,6 +97,12 @@ struct QwenApp {
     waker_installed: bool,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     auto_started: bool,
+    /// `usage.revision` as last saved to `usage.json`.
+    saved_usage_rev: u64,
+    /// `log_seq` as last appended to `calls.jsonl`.
+    saved_log_seq: u64,
+    /// Call log page: view, page, page size and sort.
+    log_state: crate::dashboard::LogTableState,
 }
 
 impl QwenApp {
@@ -140,6 +146,12 @@ impl QwenApp {
             .unwrap_or(cfg.effort);
 
         let mut init_tele = Telemetry::default();
+        init_tele.usage = Arc::new(crate::usage::UsageBook::load());
+        init_tele.logs = Arc::new(crate::usage::load_calls());
+        let mut log_state = crate::dashboard::LogTableState::default();
+        if let Some(n) = prefs.log_page_size.filter(|n| crate::dashboard::PAGE_SIZES.contains(n)) {
+            log_state.page_size = n;
+        }
         init_tele.host = host.clone();
         init_tele.port = port;
         init_tele.draft = draft;
@@ -191,6 +203,9 @@ impl QwenApp {
             waker_installed: false,
             waker_slot: Arc::new(Mutex::new(None)),
             auto_started: false,
+            saved_usage_rev: 0,
+            saved_log_seq: 0,
+            log_state,
         }
     }
 
@@ -573,6 +588,15 @@ impl App for QwenApp {
         }
 
         let snap = self.telemetry.snapshot();
+        if snap.usage.revision != self.saved_usage_rev {
+            snap.usage.save();
+            self.saved_usage_rev = snap.usage.revision;
+        }
+        if snap.log_seq != self.saved_log_seq {
+            let n = ((snap.log_seq - self.saved_log_seq) as usize).min(snap.logs.len());
+            crate::usage::append_calls(snap.logs.iter().take(n).rev(), &snap.logs);
+            self.saved_log_seq = snap.log_seq;
+        }
         let theme = ui.theme();
         let hovering_files = ui.files_hovering();
         let bar = ui.title_bar_insets();
@@ -820,86 +844,19 @@ impl QwenApp {
             _ => {}
         }
 
-        // 4 live metric cards
-        ui.grid_cols(4).w_fill().gap(12).children(|ui| {
-            metric_card(
-                ui,
-                theme,
-                "解码速度",
-                if snap.last_decode_tps > 0.0 {
-                    format!("{:.1} tok/s", snap.last_decode_tps)
-                } else {
-                    "-- tok/s".into()
-                },
-                if snap.last_decode_tps > 0.0 {
-                    format!("{:.2} tok/step · {}", snap.last_tokens_per_step, snap.spec_mode.label_zh())
-                } else {
-                    snap.spec_mode.label_zh().into()
-                },
-            );
-            let kv_sub = match snap.last_cache_tier {
-                CacheTier::ColdSsd => format!(
-                    "SSD 恢复 {} tok ({:.0}ms) · 命中 R:{}/S:{}",
-                    snap.last_cached_tokens, snap.last_ssd_restore_ms, snap.ram_cache_hits, snap.ssd_cache_hits
-                ),
-                CacheTier::HotRam => format!(
-                    "RAM 命中 {} tok · 命中 R:{}/S:{}",
-                    snap.last_cached_tokens, snap.ram_cache_hits, snap.ssd_cache_hits
-                ),
-                CacheTier::None => format!(
-                    "RAM {}/{} 槽 · SSD {} 快照 ({:.0} MB)",
-                    snap.active_cache_slots,
-                    snap.cache_slots,
-                    snap.ssd_entries,
-                    snap.ssd_used_bytes as f64 / 1e6
-                ),
-            };
-            metric_card(
-                ui,
-                theme,
-                "首字填充 / FlashKV",
-                if snap.last_prefill_tps > 0.0 {
-                    format!("{:.0} tok/s", snap.last_prefill_tps)
-                } else {
-                    "-- tok/s".into()
-                },
-                kv_sub,
-            );
-            let spec_val = if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 || snap.last_dflash_drafted > 0 {
-                let total_d = snap.last_sam_drafted + snap.last_mtp_drafted + snap.last_dflash_drafted;
-                let total_a = snap.last_sam_accepted + snap.last_mtp_accepted + snap.last_dflash_accepted;
-                format!("{:.0}%", 100.0 * total_a as f64 / total_d as f64)
-            } else if snap.spec_mode == SpecMode::Off {
-                "关闭".into()
-            } else {
-                "待测".into()
-            };
-            let spec_sub = if snap.last_dflash_drafted > 0 {
-                format!(
-                    "DFlash2 {}/{} · SAM {}/{}",
-                    snap.last_dflash_accepted, snap.last_dflash_drafted, snap.last_sam_accepted, snap.last_sam_drafted
-                )
-            } else if snap.last_sam_drafted > 0 || snap.last_mtp_drafted > 0 {
-                format!(
-                    "SAM {}/{} · MTP {}/{}",
-                    snap.last_sam_accepted, snap.last_sam_drafted, snap.last_mtp_accepted, snap.last_mtp_drafted
-                )
-            } else {
-                format!("SAM={} · MTP={} · {}", snap.sam_draft, snap.draft, snap.effort.as_str())
-            };
-            metric_card(ui, theme, "投机加速命中", spec_val, spec_sub);
-            metric_card(
-                ui,
-                theme,
-                "请求计数",
-                snap.total_requests.to_string(),
-                snap.active_endpoint.clone().unwrap_or_else(|| "空闲待命".into()),
-            );
-        });
+        // KPI cards: TTFT, decode speed, cache hit rate, requests / errors (equal height)
+        crate::dashboard::kpi_row(ui, snap, theme);
 
         // 3-in-1 API Endpoints & Acceleration bar
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().gap(12).children(|ui| {
+                // Token usage by period + charts (30-day tokens, decode speed, endpoints, heatmap)
+                crate::dashboard::usage_section(ui, snap, theme);
+                if crate::dashboard::recent_calls_card(ui, snap, theme) {
+                    self.page = Page::Logs;
+                    self.log_state.view = crate::dashboard::LogView::Calls;
+                }
+
                 // Quick acceleration scheme bar
                 ui.card().w_fill().p(14).gap(10).children(|ui| {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -1170,79 +1127,10 @@ impl QwenApp {
     }
 
     fn render_logs(&mut self, ui: &mut Ui<'_>, snap: &Telemetry, theme: Theme) {
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.heading("实时请求日志");
-            ui.spacer();
-            ui.text(format!("最近 {} 条", snap.logs.len()))
-                .text_sm()
-                .text_color(theme.muted_foreground);
-        });
-
-        ui.scroll()
-            .fill()
-            .bg(theme.surface)
-            .bordered()
-            .rounded_lg()
-            .p(12)
-            .children(|ui| {
-                if snap.logs.is_empty() {
-                    ui.column().w_fill().p(32).items_center().children(|ui| {
-                        ui.text("暂无请求记录。发送任意 OpenAI / Anthropic / Responses 请求后将实时显示在这里。")
-                            .text_color(theme.muted_foreground);
-                    });
-                } else {
-                    ui.column().w_fill().gap(8).children(|ui| {
-                        for (i, log) in snap.logs.iter().enumerate() {
-                            ui.key(i, |ui| {
-                                ui.container(
-                                    Style::row()
-                                        .w_fill()
-                                        .p(10)
-                                        .gap(10)
-                                        .items_center()
-                                        .bg(theme.background)
-                                        .border(1.0, theme.border)
-                                        .rounded(6.0),
-                                )
-                                .children(|ui| {
-                                    let tone = if log.error.is_some() { Tone::Danger } else { Tone::Success };
-                                    ui.badge(log.endpoint.as_str()).tone(tone);
-                                    if let Some(err) = &log.error {
-                                        ui.text(err.as_str()).text_sm().text_color(theme.danger);
-                                    } else {
-                                        let mut spec = String::new();
-                                        if log.sam_drafted > 0 {
-                                            spec.push_str(&format!(" · SAM {}/{}", log.sam_accepted, log.sam_drafted));
-                                        }
-                                        if log.mtp_drafted > 0 {
-                                            spec.push_str(&format!(
-                                                " · MTP {:.0}%",
-                                                100.0 * log.mtp_accepted as f64 / log.mtp_drafted as f64
-                                            ));
-                                        }
-                                        let cache_tag = match log.cache_tier {
-                                            CacheTier::ColdSsd => format!("+{} SSD {:.0}ms", log.cached_tokens, log.ssd_restore_ms),
-                                            CacheTier::HotRam => format!("+{} RAM", log.cached_tokens),
-                                            CacheTier::None => "+0".into(),
-                                        };
-                                        ui.text(format!(
-                                            "prompt {} ({}) · gen {} · prefill {:.0} tok/s · decode {:.1} tok/s ({:.2} tok/step){}",
-                                            log.prompt_tokens.saturating_sub(log.cached_tokens),
-                                            cache_tag,
-                                            log.gen_tokens,
-                                            log.prefill_tps,
-                                            log.decode_tps,
-                                            log.tokens_per_step,
-                                            spec
-                                        ))
-                                        .text_sm();
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-            });
+        if crate::dashboard::logs_page(ui, snap, theme, &mut self.log_state) {
+            self.prefs.log_page_size = Some(self.log_state.page_size);
+            self.prefs.save();
+        }
     }
 
     fn render_settings(&mut self, ui: &mut Ui<'_>, snap: &Telemetry, theme: Theme) {
@@ -1466,14 +1354,6 @@ impl QwenApp {
             });
         });
     }
-}
-
-fn metric_card(ui: &mut Ui<'_>, theme: Theme, label: &str, value: String, sub: String) {
-    ui.card().p(14).gap(4).children(|ui| {
-        ui.text(label).text_sm().text_color(theme.muted_foreground);
-        ui.heading(value);
-        ui.text(sub).text_sm().text_color(theme.muted_foreground);
-    });
 }
 
 fn endpoint_row(

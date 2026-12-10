@@ -42,7 +42,9 @@ pub enum ServerPhase {
     Error(String),
 }
 
-#[derive(Clone, Debug)]
+/// One finished API call; persisted to `calls.jsonl` (see [`crate::usage::load_calls`]).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RequestLog {
     pub timestamp: u64,
     pub endpoint: String,
@@ -61,6 +63,12 @@ pub struct RequestLog {
     pub dflash_accepted: usize,
     pub dflash_drafted: usize,
     pub tokens_per_step: f64,
+    /// Time to first token (prefix reuse + prefill + first sample), ms. 0 for failed requests.
+    pub ttft_ms: f64,
+    /// Prefill + decode wall time, ms. 0 for failed requests.
+    pub total_ms: f64,
+    /// Why generation ended (`stop`, `length`, …); empty for failed requests.
+    pub finish: String,
     pub error: Option<String>,
 }
 
@@ -93,6 +101,8 @@ pub struct Telemetry {
     pub last_ssd_restore_ms: f64,
     pub effort: Effort,
     pub total_requests: u64,
+    /// Persistent per-day usage, endpoint and heatmap tallies (seeded from disk by the GUI).
+    pub usage: Arc<crate::usage::UsageBook>,
     pub active_endpoint: Option<String>,
     pub last_prefill_tps: f64,
     pub last_decode_tps: f64,
@@ -108,7 +118,11 @@ pub struct Telemetry {
     pub last_cache_tier: CacheTier,
     pub last_prompt_tokens: usize,
     pub last_gen_tokens: usize,
-    pub logs: VecDeque<RequestLog>,
+    /// Newest first, at most [`crate::usage::CALL_HISTORY`]; behind an `Arc` so a frame's snapshot
+    /// does not copy thousands of entries.
+    pub logs: Arc<VecDeque<RequestLog>>,
+    /// Calls pushed to `logs` since start, so the UI knows which ones to persist.
+    pub log_seq: u64,
 }
 
 impl Default for Telemetry {
@@ -141,6 +155,8 @@ impl Default for Telemetry {
             last_ssd_restore_ms: 0.0,
             effort: Effort::High,
             total_requests: 0,
+            usage: Arc::default(),
+            log_seq: 0,
             active_endpoint: None,
             last_prefill_tps: 0.0,
             last_decode_tps: 0.0,
@@ -156,8 +172,20 @@ impl Default for Telemetry {
             last_cache_tier: CacheTier::None,
             last_prompt_tokens: 0,
             last_gen_tokens: 0,
-            logs: VecDeque::with_capacity(64),
+            logs: Arc::default(),
         }
+    }
+}
+
+impl Telemetry {
+    /// Adds a finished call to the front of `logs`, dropping the oldest beyond the cap.
+    pub fn push_log(&mut self, log: RequestLog) {
+        let logs = Arc::make_mut(&mut self.logs);
+        while logs.len() >= crate::usage::CALL_HISTORY {
+            logs.pop_back();
+        }
+        logs.push_front(log);
+        self.log_seq += 1;
     }
 }
 
@@ -2172,11 +2200,23 @@ fn engine_loop(
                         dflash_accepted: stats.dflash_accepted,
                         dflash_drafted: stats.dflash_drafted,
                         tokens_per_step: stats.tokens_per_step(),
+                        ttft_ms: stats.prefill_s * 1000.0,
+                        total_ms: (stats.prefill_s + stats.decode_s) * 1000.0,
+                        finish: stats.finish.to_string(),
                         error: None,
                     };
                     t.update(|s| {
                         s.active_endpoint = None;
                         s.total_requests += 1;
+                        Arc::make_mut(&mut s.usage).record(
+                            log.timestamp,
+                            &log.endpoint,
+                            true,
+                            log.prompt_tokens,
+                            log.cached_tokens,
+                            log.gen_tokens,
+                            log.ttft_ms,
+                        );
                         s.active_cache_slots = active_slots;
                         s.hot_ram_kv_bytes = hot_ram_kv;
                         s.ssd_entries = ks.entries;
@@ -2201,10 +2241,7 @@ fn engine_loop(
                         s.last_cached_tokens = log.cached_tokens;
                         s.last_prompt_tokens = log.prompt_tokens;
                         s.last_gen_tokens = log.gen_tokens;
-                        if s.logs.len() >= 64 {
-                            s.logs.pop_back();
-                        }
-                        s.logs.push_front(log);
+                        s.push_log(log);
                     });
                 }
                 let _ = job.tx.send(Piece::Done(stats));
@@ -2215,29 +2252,14 @@ fn engine_loop(
                 if let Some(t) = &telemetry {
                     t.update(|s| {
                         s.active_endpoint = None;
-                        if s.logs.len() >= 64 {
-                            s.logs.pop_back();
-                        }
-                        s.logs.push_front(RequestLog {
+                        s.push_log(RequestLog {
                             timestamp: now(),
                             endpoint: job.endpoint.clone(),
-                            prompt_tokens: 0,
-                            cached_tokens: 0,
-                            cache_tier: CacheTier::None,
-                            ssd_restore_ms: 0.0,
-                            gen_tokens: 0,
-                            prefill_tps: 0.0,
-                            decode_tps: 0.0,
-                            mtp_accept_pct: None,
-                            sam_accepted: 0,
-                            sam_drafted: 0,
-                            mtp_accepted: 0,
-                            mtp_drafted: 0,
-                            dflash_accepted: 0,
-                            dflash_drafted: 0,
                             tokens_per_step: 1.0,
                             error: Some(msg.clone()),
+                            ..Default::default()
                         });
+                        Arc::make_mut(&mut s.usage).record(now(), &job.endpoint, false, 0, 0, 0, 0.0);
                     });
                 }
                 let _ = job.tx.send(Piece::Error(msg));
