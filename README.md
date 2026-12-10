@@ -87,6 +87,8 @@
 open dist/QOM.app
 ```
 
+也可以直接从 [Releases](https://github.com/Quorafind/QOM/releases) 下载打包好的 `QOM.app`（Apple Silicon，ad-hoc 签名）：首次打开若被拦截，到「系统设置 → 隐私与安全性」点「仍要打开」，或执行 `xattr -dr com.apple.quarantine /Applications/QOM.app`。
+
 打开后点击 **「选择模型目录…」** 选中模型文件夹（或直接拖入窗口），加载完成后服务会监听在 `http://127.0.0.1:8080`。
 
 ### 3. 接入客户端
